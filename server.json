@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "org.toolbox24/mcp",
   "title": "ToolBox24 Metrology & Engineering",
-  "description": "ISO 80000 / NIST SP 811 unit converter (139,000+ routes), 78 Engineering Bridges, 76 calculators, and developer utilities",
+  "description": "ISO 80000 / NIST SP 811 unit converter (139,000+ routes), 78 Engineering Bridges & 76 calculators",
   "repository": {
     "url": "https://github.com/xhashanu/toolbox24-mcp",
     "source": "github"
