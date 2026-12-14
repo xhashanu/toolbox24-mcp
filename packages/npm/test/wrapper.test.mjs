@@ -70,5 +70,12 @@ test("thin npm wrapper launches toolbox24-mcp and serves MCP tools over stdio", 
 
   assert.equal(initResp.result.serverInfo.name, "toolbox24");
   const toolNames = listResp.result.tools.map((t) => t.name).sort();
-  assert.deepEqual(toolNames, ["convert_unit", "list_quantities"]);
+  assert.deepEqual(toolNames, [
+    "convert_units",
+    "execute_tool",
+    "get_tool_schema",
+    "list_categories",
+    "manage_categories",
+    "search_tools",
+  ]);
 });

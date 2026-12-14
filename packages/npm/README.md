@@ -42,10 +42,19 @@ npx -y @toolbox24/mcp
 }
 ```
 
-## Tools
+## Tools (6-Tool `< 1,500`-Token Surface)
 
-- **`convert_unit`**: Convert a numeric value between compatible physical units via coherent SI base units with SI derivation proof and ISO 80000 / NIST SP 811 / CODATA 2022 citation.
-- **`list_quantities`**: List all supported ISO 80000 physical quantities or inspect all units for a specific quantity.
+- **`convert_units`**: Convert physical, affine, reciprocal, radix, color, and currency units with NIST SP 811 / ISO 80000 proofs.
+- **`list_categories`**: List active or all 93 categories across 9 discipline groups.
+- **`search_tools`**: Sub-5ms SQLite FTS5 search across units, 78 Engineering Bridges, 76 calculators, and 175 utilities.
+- **`get_tool_schema`**: Fetch on-demand JSON Schema for any tool.
+- **`execute_tool`**: Lazy-load and run Engineering Bridges, calculators, and utilities.
+- **`manage_categories`**: Enable/disable categories and packs with live `tools/list_changed` reload.
+
+```bash
+npx -y @toolbox24/mcp setup    # Interactive client scanner & pack selector
+npx -y @toolbox24/mcp status   # Active categories & exact token budget
+```
 
 ## Source & License
 

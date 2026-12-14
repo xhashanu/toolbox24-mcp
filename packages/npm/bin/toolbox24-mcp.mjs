@@ -1,19 +1,41 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
-const pkg = JSON.parse(
-  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-);
 const extraArgs = process.argv.slice(2);
+const versionOverride = process.env.TOOLBOX24_MCP_VERSION;
 const packageSpec =
-  process.env.TOOLBOX24_MCP_SPEC || `toolbox24-mcp==${pkg.version}`;
+  process.env.TOOLBOX24_MCP_SPEC ||
+  (versionOverride ? `toolbox24-mcp==${versionOverride}` : "toolbox24-mcp>=0.2.0,<1.0.0");
+
+function findUvxCandidates() {
+  const home = homedir();
+  const extraPaths =
+    process.platform === "win32"
+      ? [
+          join(home, ".local", "bin", "uvx.exe"),
+          join(home, ".cargo", "bin", "uvx.exe"),
+          join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "Programs", "uv", "uvx.exe"),
+        ]
+      : [
+          join(home, ".local", "bin", "uvx"),
+          join(home, ".cargo", "bin", "uvx"),
+        ];
+
+  const found = ["uvx"];
+  for (const p of extraPaths) {
+    if (existsSync(p)) found.push(p);
+  }
+  return found;
+}
 
 const candidates = [
-  {
-    cmd: "uvx",
-    args: ["--from", packageSpec, "toolbox24-mcp", ...extraArgs],
-  },
+  ...findUvxCandidates().map((cmd) => ({
+    cmd,
+    args: ["--quiet", "--from", packageSpec, "toolbox24-mcp", ...extraArgs],
+  })),
   {
     cmd: "toolbox24-mcp",
     args: extraArgs,
@@ -23,12 +45,8 @@ const candidates = [
 function launch(index) {
   if (index >= candidates.length) {
     process.stderr.write(
-      [
-        "Error: Could not launch toolbox24-mcp.",
-        "Install uv (recommended): https://docs.astral.sh/uv/getting-started/installation/",
-        "Or install via pip:       pip install toolbox24-mcp",
-        "",
-      ].join("\n"),
+      "Error: Could not find `uvx` or `toolbox24-mcp`.\n" +
+        "Install uv: curl -LsSf https://astral.sh/uv/install.sh | sh (or https://docs.astral.sh/uv/)\n",
     );
     process.exit(1);
   }
@@ -47,9 +65,7 @@ function launch(index) {
 
   for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {
-      if (!child.killed) {
-        child.kill(signal);
-      }
+      if (!child.killed) child.kill(signal);
     });
   }
 

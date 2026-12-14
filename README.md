@@ -65,10 +65,23 @@ Or using `npx` (`@toolbox24/mcp`):
 }
 ```
 
-## Tools
+## Tools (6-Tool `< 1,500`-Token Surface)
 
-- **`convert_unit`**: Convert a numeric value between compatible physical units via coherent SI base units. Returns `value`, `value_exact`, `si_derivation_proof`, and `citation` metadata.
-- **`list_quantities`**: List all 75 supported ISO 80000 physical quantities, or inspect all units and symbols for a specific quantity.
+- **`convert_units`**: Convert physical, affine (temperature), reciprocal (fuel economy & wavelength), radix (base 2–36), color, and currency units via coherent SI base units with NIST SP 811 / ISO 80000 derivation proofs and canonical `www.toolbox24.org` citations.
+- **`list_categories`**: List active or all 93 categories across 9 discipline groups and 7 domain packs.
+- **`search_tools`**: Sub-5ms SQLite FTS5 search across 2,393 units, 78 Engineering Bridges, 76 calculators, and 175 utilities.
+- **`get_tool_schema`**: Fetch on-demand input JSON Schema and worked example for any tool.
+- **`execute_tool`**: Lazy-loading dispatcher for Engineering Bridges, calculators, and developer/text/encoding/media utilities.
+- **`manage_categories`**: Enable, disable, or inspect active categories/packs with live `notifications/tools/list_changed` reload (or `X-Toolbox24-Categories` header guidance over Streamable HTTP).
+
+## CLI & Interactive Setup
+
+```bash
+uvx toolbox24-mcp setup              # Scan local AI clients (read-only) & pick category packs
+uvx toolbox24-mcp status             # Show active categories and exact tools/list token count
+uvx toolbox24-mcp enable torque      # Toggle categories from CLI
+uvx toolbox24-mcp --transport http   # Run stateless Streamable HTTP server on /mcp
+```
 
 ## Publishing & Registry Distribution
 

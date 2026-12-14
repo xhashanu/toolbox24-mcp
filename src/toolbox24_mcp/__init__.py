@@ -1,3 +1,3 @@
-"""ToolBox24 MCP Server — ISO 80000 & NIST SP 811 scientific unit converter."""
+"""ToolBox24 MCP Server — ISO 80000, NIST SP 811 & Engineering Metrology MCP Server."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

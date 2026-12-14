@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "toolbox24-mcp"
-version = "0.1.0"
-description = "ISO 80000 & NIST SP 811 scientific unit converter and metrology MCP server"
+version = "0.2.0"
+description = "ISO 80000 & NIST SP 811 scientific unit converter, engineering bridges, and metrology MCP server"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -30,8 +30,12 @@ Homepage = "https://www.toolbox24.org"
 Repository = "https://github.com/xhashanu/toolbox24-mcp"
 Issues = "https://github.com/xhashanu/toolbox24-mcp/issues"
 
+[project.optional-dependencies]
+media = ["pillow>=11.0.0"]
+hosted = ["pillow>=11.0.0", "redis>=5.0.0"]
+
 [project.scripts]
-toolbox24-mcp = "toolbox24_mcp.server:main"
+toolbox24-mcp = "toolbox24_mcp.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/toolbox24_mcp"]
