@@ -30,7 +30,7 @@ def _require_pillow() -> Any:
         from PIL import Image
     except ImportError as exc:
         raise ToolError(
-            "Install media support with: uvx 'toolbox24-mcp[media]' or use https://mcp.toolbox24.org/mcp"
+            "Install media support with: uvx 'toolbox24-mcp[media]' or use https://www.toolbox24.org/mcp"
         ) from exc
     return Image
 
