@@ -10,7 +10,7 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 dependencies = ["mcp>=2.0.0"]
-authors = [{ name = "ToolBox24", email = "contact@toolbox24.org" }]
+authors = [{ name = "Ashanul Hoque", email = "ashanul@toolbox24.org" }]
 keywords = ["mcp", "units", "metrology", "iso-80000", "nist", "scientific"]
 classifiers = [
     "Development Status :: 4 - Beta",

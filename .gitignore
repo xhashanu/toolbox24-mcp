@@ -10,3 +10,4 @@ build/
 .mcp-registry/
 *.key
 *.pem
+node_modules/

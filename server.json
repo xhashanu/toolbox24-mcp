@@ -11,9 +11,19 @@
   "version": "0.1.0",
   "packages": [
     {
+      "registryType": "npm",
+      "identifier": "@toolbox24/mcp",
+      "version": "0.1.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      }
+    },
+    {
       "registryType": "pypi",
       "identifier": "toolbox24-mcp",
       "version": "0.1.0",
+      "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
       }

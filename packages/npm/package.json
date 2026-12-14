@@ -1,0 +1,46 @@
+{
+  "name": "@toolbox24/mcp",
+  "version": "0.1.0",
+  "description": "ISO 80000 & NIST SP 811 scientific unit converter and metrology MCP server (thin npm launcher for toolbox24-mcp)",
+  "mcpName": "org.toolbox24/mcp",
+  "license": "MIT",
+  "author": "Ashanul Hoque <ashanul@toolbox24.org>",
+  "homepage": "https://www.toolbox24.org",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xhashanu/toolbox24-mcp.git",
+    "directory": "packages/npm"
+  },
+  "bugs": {
+    "url": "https://github.com/xhashanu/toolbox24-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "units",
+    "unit-converter",
+    "metrology",
+    "iso-80000",
+    "nist",
+    "codata",
+    "scientific"
+  ],
+  "type": "module",
+  "bin": {
+    "toolbox24-mcp": "bin/toolbox24-mcp.mjs"
+  },
+  "files": [
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/wrapper.test.mjs"
+  }
+}

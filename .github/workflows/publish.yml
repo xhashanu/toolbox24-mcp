@@ -36,8 +36,24 @@ jobs:
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
 
-  mcp-registry:
+  npm:
     needs: pypi
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    defaults:
+      run:
+        working-directory: packages/npm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm publish --provenance --access public
+
+  mcp-registry:
+    needs: [pypi, npm]
     if: ${{ vars.ENABLE_MCP_REGISTRY_PUBLISH != 'false' }}
     runs-on: ubuntu-latest
     steps:
@@ -46,17 +62,26 @@ jobs:
         run: |
           curl -fsSL https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz | tar -xz mcp-publisher
           sudo mv mcp-publisher /usr/local/bin/
-      - name: Wait for PyPI package availability
+      - name: Wait for PyPI and npm package availability
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          pypi_ok=0
+          npm_ok=0
           for i in $(seq 1 20); do
-            if curl -fsS "https://pypi.org/pypi/toolbox24-mcp/${VERSION}/json" > /dev/null; then
+            if [ "$pypi_ok" -eq 0 ] && curl -fsS "https://pypi.org/pypi/toolbox24-mcp/${VERSION}/json" > /dev/null; then
               echo "PyPI version ${VERSION} is live"
+              pypi_ok=1
+            fi
+            if [ "$npm_ok" -eq 0 ] && curl -fsS "https://registry.npmjs.org/@toolbox24%2Fmcp/${VERSION}" > /dev/null; then
+              echo "npm version ${VERSION} is live"
+              npm_ok=1
+            fi
+            if [ "$pypi_ok" -eq 1 ] && [ "$npm_ok" -eq 1 ]; then
               exit 0
             fi
             sleep 6
           done
-          echo "Timed out waiting for PyPI"
+          echo "Timed out waiting for PyPI (${pypi_ok}) or npm (${npm_ok})"
           exit 1
       - name: Authenticate via DNS and publish to MCP Registry
         env:

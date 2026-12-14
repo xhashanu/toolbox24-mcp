@@ -1,0 +1,11 @@
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties: {}
+  commandFunction: |-
+    (config) => ({
+      command: "uv",
+      args: ["tool", "run", "toolbox24-mcp"]
+    })
+  exampleConfig: {}
