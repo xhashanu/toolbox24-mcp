@@ -40,7 +40,7 @@ jobs:
 
       - name: Deploy via SSH (runs deploy/deploy.sh)
         if: steps.cfg.outputs.mode == 'ssh'
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@v1.2.5
         env:
           VPS_MCP_PATH: ${{ secrets.VPS_MCP_PATH || '/opt/toolbox24-mcp' }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
