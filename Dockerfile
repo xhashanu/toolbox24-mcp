@@ -10,7 +10,7 @@ COPY src ./src
 RUN uv venv /opt/venv \
     && uv pip install --python /opt/venv/bin/python ".[hosted]"
 
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.15-slim-bookworm AS runtime
 
 LABEL io.modelcontextprotocol.server.name="org.toolbox24/mcp" \
       org.opencontainers.image.title="ToolBox24 MCP Server" \
