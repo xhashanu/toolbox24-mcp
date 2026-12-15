@@ -12,7 +12,16 @@ GIT_REMOTE="${MCP_GIT_REMOTE:-origin}"
 DEPLOY_BRANCH="${MCP_DEPLOY_BRANCH:-main}"
 SERVICE_NAME="${MCP_SERVICE_NAME:-toolbox24-mcp}"
 VENV_DIR="${MCP_VENV_DIR:-${APP_DIR}/.venv}"
-UV_BIN="${UV_BIN:-$(command -v uv || echo /usr/local/bin/uv)}"
+UV_BIN="${UV_BIN:-}"
+if [[ -z "${UV_BIN}" ]]; then
+    for cand in "$(command -v uv || true)" "/usr/local/bin/uv" "${HOME:-/root}/.local/bin/uv" "${HOME:-/root}/.cargo/bin/uv"; do
+        if [[ -n "${cand}" && -x "${cand}" ]]; then
+            UV_BIN="${cand}"
+            break
+        fi
+    done
+    UV_BIN="${UV_BIN:-/usr/local/bin/uv}"
+fi
 LOG_DIR="${SCRIPT_DIR}/logs"
 LOCK_FILE="/tmp/toolbox24-mcp-deploy.lock"
 LAST_GOOD_FILE="${SCRIPT_DIR}/.last_good_sha"
@@ -55,15 +64,15 @@ log_info "=== Starting toolbox24-mcp bare-metal deploy (dir=${APP_DIR}, branch=$
 cd "${APP_DIR}"
 
 PREV_SHA=""
-if git rev-parse --verify HEAD >/dev/null 2>&1; then
-    PREV_SHA="$(git rev-parse HEAD)"
+if git -c "safe.directory=${APP_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
+    PREV_SHA="$(git -c "safe.directory=${APP_DIR}" rev-parse HEAD)"
 fi
 
 log_info "Fetching ${GIT_REMOTE}/${DEPLOY_BRANCH}..."
-git fetch --prune "${GIT_REMOTE}" "${DEPLOY_BRANCH}"
+git -c "safe.directory=${APP_DIR}" fetch --prune "${GIT_REMOTE}" "${DEPLOY_BRANCH}"
 REV_TO_CHECKOUT="${TARGET_REV:-${GIT_REMOTE}/${DEPLOY_BRANCH}}"
-git reset --hard "${REV_TO_CHECKOUT}"
-NEW_SHA="$(git rev-parse HEAD)"
+git -c "safe.directory=${APP_DIR}" reset --hard "${REV_TO_CHECKOUT}"
+NEW_SHA="$(git -c "safe.directory=${APP_DIR}" rev-parse HEAD)"
 log_info "Checked out revision: ${NEW_SHA} (previous: ${PREV_SHA:-none})"
 
 if [[ ! -x "${UV_BIN}" ]]; then
@@ -83,7 +92,7 @@ log_info "Restarting systemd service ${SERVICE_NAME}..."
 if [[ "$(id -u)" -eq 0 ]]; then
     systemctl restart "${SERVICE_NAME}"
 else
-    sudo systemctl restart "${SERVICE_NAME}"
+    sudo -n systemctl restart "${SERVICE_NAME}"
 fi
 
 if [[ -f "${SCRIPT_DIR}/healthcheck.sh" ]]; then

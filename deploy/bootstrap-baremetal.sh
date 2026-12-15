@@ -11,9 +11,18 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="${MCP_APP_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
-DEPLOY_USER="${MCP_DEPLOY_USER:-deploy}"
-WEB_USER="${MCP_WEB_USER:-www-data}"
-WEB_GROUP="${MCP_WEB_GROUP:-www-data}"
+DIR_OWNER="$(stat -c '%U' "${APP_DIR}")"
+DIR_GROUP="$(stat -c '%G' "${APP_DIR}")"
+if [[ "${APP_DIR}" == /home/* && "${DIR_OWNER}" != "root" ]]; then
+    DEFAULT_USER="${DIR_OWNER}"
+    DEFAULT_GROUP="${DIR_GROUP}"
+else
+    DEFAULT_USER="deploy"
+    DEFAULT_GROUP="www-data"
+fi
+DEPLOY_USER="${MCP_DEPLOY_USER:-${DEFAULT_USER}}"
+WEB_USER="${MCP_WEB_USER:-${DEFAULT_USER}}"
+WEB_GROUP="${MCP_WEB_GROUP:-${DEFAULT_GROUP}}"
 VENV_DIR="${APP_DIR}/.venv"
 
 echo "[INFO] Bootstrapping toolbox24-mcp bare-metal service in ${APP_DIR}..."

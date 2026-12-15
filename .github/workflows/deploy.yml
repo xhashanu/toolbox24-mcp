@@ -40,7 +40,7 @@ jobs:
 
       - name: Deploy via SSH (runs deploy/deploy.sh)
         if: steps.cfg.outputs.mode == 'ssh'
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@v1.2.5
         env:
           VPS_MCP_PATH: ${{ secrets.VPS_MCP_PATH || '/opt/toolbox24-mcp' }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -62,7 +62,7 @@ jobs:
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
         run: |
-          PAYLOAD=$(printf '{"ref":"refs/heads/main","after":"%s"}' "$TARGET_SHA")
+          PAYLOAD=$(printf '{"ref":"refs/heads/main","after":"%s","repository":{"name":"toolbox24-mcp"}}' "$TARGET_SHA")
           SIG="sha256=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | sed 's/^.* //')"
           curl -fsS -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
