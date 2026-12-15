@@ -33,9 +33,18 @@ Perform this one-time bootstrap using the **`toolbox24`** npm account (which own
 
 ---
 
-## Step B — Configure npm Trusted Publishing (OIDC) & Tag `v0.1.1+`
+## Step B — Configure npm Authentication (`NPM_TOKEN` or OIDC Trusted Publishing) & Tag `v0.2.x`
 
-Once `@toolbox24/mcp@0.1.0` exists on npmjs.com:
+`.github/workflows/publish.yml` supports **both** authentication methods automatically:
+
+### Option 1: Granular Access Token (`NPM_TOKEN` — Works Immediately)
+1. On npmjs.com, go to **Access Tokens → Generate New Token → Granular Access Token**.
+2. Grant **Read and write** permission on `@toolbox24/mcp` (and enable **Bypass two-factor authentication (2FA)** for automation if prompted).
+3. In GitHub (`xhashanu/toolbox24-mcp`), open **Settings → Secrets and variables → Actions** and add secret `NPM_TOKEN`.
+4. `actions/setup-node@v4` configures `registry-url: https://registry.npmjs.org` with `NODE_AUTH_TOKEN`, so `npm publish --access public` authenticates automatically.
+
+### Option 2: npm Trusted Publishing (OIDC — Passwordless)
+Once `@toolbox24/mcp` exists on npmjs.com (leave `NPM_TOKEN` unset to use OIDC):
 
 1. Open the package access settings on npmjs.com while signed in as **`toolbox24`**:
    `https://www.npmjs.com/package/@toolbox24/mcp/access`
@@ -46,17 +55,19 @@ Once `@toolbox24/mcp@0.1.0` exists on npmjs.com:
    - **Environment name**: *(leave blank — `.github/workflows/publish.yml` intentionally omits `environment:` on the `npm` job)*
 3. Save the Trusted Publisher configuration.
    > Note: `.github/workflows/publish.yml` uses Node `24` (npm `>= 11.5.1`) with `permissions: { id-token: write, contents: read }` and performs native OIDC provenance publishing via `npm publish --provenance --access public`.
-4. For future releases (e.g. `0.1.1`), update only your Python code/data, then bump the version across:
-   - `pyproject.toml` (`version = "0.1.1"`)
-   - `packages/npm/package.json` (`"version": "0.1.1"`)
-   - `server.json` (`"version": "0.1.1"` at root and in both `packages[]` entries)
-   - `smithery.yaml` (`"@toolbox24/mcp@0.1.1"`)
-   - `Dockerfile` (`toolbox24-mcp==0.1.1`)
-5. Commit, push `main`, and push the matching release tag:
-   ```bash
-   git tag v0.1.1
-   git push origin v0.1.1
-   ```
+
+### Release Checklist
+For each release (e.g. `0.2.1`), bump the version across:
+- `pyproject.toml` (`version = "0.2.1"`)
+- `src/toolbox24_mcp/__init__.py` (`__version__ = "0.2.1"`)
+- `packages/npm/package.json` (`"version": "0.2.1"`)
+- `server.json` (`"version": "0.2.1"` at root and in both `packages[]` entries)
+
+Commit, push `main`, and push the matching release tag (the workflow verifies version parity across all four files before publishing):
+```bash
+git tag v0.2.1
+git push origin v0.2.1
+```
 
 ---
 

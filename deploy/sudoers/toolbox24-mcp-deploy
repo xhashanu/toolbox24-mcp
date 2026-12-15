@@ -1,0 +1,4 @@
+# Allow deploy user to restart and inspect toolbox24-mcp without password
+# Install target: /etc/sudoers.d/toolbox24-mcp-deploy (chmod 0440)
+
+deploy ALL=(ALL) NOPASSWD: /bin/systemctl restart toolbox24-mcp, /bin/systemctl status toolbox24-mcp, /usr/bin/systemctl restart toolbox24-mcp, /usr/bin/systemctl status toolbox24-mcp

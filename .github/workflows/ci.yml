@@ -19,6 +19,12 @@ jobs:
       - run: uv sync --group dev
       - run: uv run ruff check .
       - run: uv run pytest -q
+      - name: Validate bare-metal deploy shell scripts
+        run: |
+          for sf in deploy/*.sh; do
+            [ -f "$sf" ] || continue
+            bash -n "$sf"
+          done
 
   test-npm-wrapper:
     runs-on: ubuntu-latest

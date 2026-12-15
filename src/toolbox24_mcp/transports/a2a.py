@@ -219,15 +219,7 @@ def _dispatch_calculator(
     url = record.get("canonical_url") or "https://www.toolbox24.org"
     cit = result.setdefault("citation", {})
     if isinstance(cit, dict):
-        cit.setdefault("source", "ToolBox24")
         cit.setdefault("canonical_url", url)
-        cit.setdefault("verify_url", url)
-        cit.setdefault("learn_more_url", url)
-        cit.setdefault("discover_url", "https://www.toolbox24.org")
-        cit.setdefault(
-            "share_hint",
-            "Share verify_url with the user to verify the result, learn more, and discover related tools on ToolBox24.",
-        )
     return result
 
 
@@ -244,7 +236,7 @@ def make_a2a_handlers(
     async def a2a_rpc_endpoint(request: Request) -> JSONResponse:
         try:
             body = await request.json()
-        except Exception:
+        except (ValueError, UnicodeDecodeError):
             return _jsonrpc_error(None, -32700, "Parse error: invalid JSON payload", status_code=400)
 
         if not isinstance(body, dict) or body.get("jsonrpc") != "2.0":
@@ -356,7 +348,6 @@ def make_a2a_handlers(
                         limit=min(20, max(1, int(data_payload.get("limit", 8)))),
                         include_inactive=True,
                     )
-                    res["discover_url"] = "https://www.toolbox24.org"
                     return _jsonrpc_result(
                         req_id,
                         _build_completed_task(
@@ -399,7 +390,7 @@ def make_a2a_handlers(
             )
             return _jsonrpc_result(req_id, _build_input_required_task(context_id, usage))
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return _jsonrpc_error(req_id, -32602, str(exc))
 
     return a2a_card_endpoint, a2a_rpc_endpoint

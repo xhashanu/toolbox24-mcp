@@ -1,11 +1,43 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 const binPath = fileURLToPath(
   new URL("../bin/toolbox24-mcp.mjs", import.meta.url),
 );
+const pkg = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+);
+
+test("thin npm wrapper forwards --version and matches package.json version", async () => {
+  const output = await new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [binPath, "--version"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    proc.stdout.setEncoding("utf8");
+    proc.stderr.setEncoding("utf8");
+    proc.stdout.on("data", (d) => (stdout += d));
+    proc.stderr.on("data", (d) => (stderr += d));
+    proc.on("error", reject);
+    proc.on("exit", (code) => {
+      if (code !== 0) {
+        reject(new Error(`Exited ${code}: ${stderr}`));
+      } else {
+        resolve(stdout.trim());
+      }
+    });
+  });
+
+  assert.match(output, /toolbox24-mcp\s+\d+\.\d+\.\d+/);
+  assert.ok(
+    output.includes(pkg.version),
+    `Expected --version output (${output}) to include package.json version (${pkg.version})`,
+  );
+});
 
 test("thin npm wrapper launches toolbox24-mcp and serves MCP tools over stdio", async () => {
   const proc = spawn(process.execPath, [binPath], {

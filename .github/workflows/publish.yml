@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +16,35 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - run: uv sync --group dev
+      - name: Verify version parity across Python, npm, and server.json
+        run: |
+          uv run python - <<'PY'
+          import json, os, pathlib, re, tomllib
+
+          pyproject_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))["project"]["version"]
+          init_text = pathlib.Path("src/toolbox24_mcp/__init__.py").read_text("utf-8")
+          m = re.search(r'__version__\s*=\s*"([^"]+)"', init_text)
+          assert m, "Missing __version__ in src/toolbox24_mcp/__init__.py"
+          init_ver = m.group(1)
+          npm_ver = json.loads(pathlib.Path("packages/npm/package.json").read_text("utf-8"))["version"]
+          srv = json.loads(pathlib.Path("server.json").read_text("utf-8"))
+          srv_ver = srv["version"]
+
+          versions = {
+              "pyproject.toml": pyproject_ver,
+              "__init__.py": init_ver,
+              "packages/npm/package.json": npm_ver,
+              "server.json": srv_ver,
+          }
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_name.startswith("v"):
+              versions["git_tag"] = ref_name.removeprefix("v")
+
+          unique = set(versions.values())
+          if len(unique) != 1:
+              raise SystemExit(f"Version mismatch detected: {versions}")
+          print(f"Verified version parity: {pyproject_ver}")
+          PY
       - run: uv run ruff check .
       - run: uv run pytest -q
       - run: uv build
@@ -47,10 +77,28 @@ jobs:
         working-directory: packages/npm
     steps:
       - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npm publish --provenance --access public
+          registry-url: "https://registry.npmjs.org"
+      - name: Test thin npm wrapper against local Python package
+        env:
+          TOOLBOX24_MCP_SPEC: ../..
+        run: npm test
+      - name: Verify npm tarball contents
+        run: npm pack --dry-run
+      - name: Publish @toolbox24/mcp to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "Publishing @toolbox24/mcp using NPM_TOKEN authentication..."
+            npm publish --access public
+          else
+            echo "NPM_TOKEN not set — publishing @toolbox24/mcp using npm OIDC Trusted Publishing..."
+            npm publish --provenance --access public
+          fi
 
   mcp-registry:
     needs: [pypi, npm]
@@ -64,7 +112,7 @@ jobs:
           sudo mv mcp-publisher /usr/local/bin/
       - name: Wait for PyPI and npm package availability
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION=$(python3 -c 'import json; print(json.load(open("packages/npm/package.json"))["version"])')
           pypi_ok=0
           npm_ok=0
           for i in $(seq 1 20); do

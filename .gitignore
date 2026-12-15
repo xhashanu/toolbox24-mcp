@@ -11,3 +11,6 @@ build/
 *.key
 *.pem
 node_modules/
+deploy/logs/
+deploy/.last_good_sha
+deploy/.deploy_history

@@ -49,7 +49,7 @@ def test_a2a_send_message_text_conversion() -> None:
         assert task["status"]["state"] == "TASK_STATE_COMPLETED"
         data_part = task["artifacts"][0]["parts"][1]["data"]
         assert abs(float(data_part["value_exact"]) - 101352.9322) < 0.05
-        assert "verify_url" in data_part["citation"]
+        assert "canonical_url" in data_part["citation"]
 
 
 def test_a2a_send_message_datapart_conversion_and_calculator() -> None:
@@ -110,7 +110,7 @@ def test_a2a_send_message_datapart_conversion_and_calculator() -> None:
         assert calc_task["status"]["state"] == "TASK_STATE_COMPLETED"
         calc_data = calc_task["artifacts"][0]["parts"][1]["data"]
         assert calc_data["significant_figures"] == 5
-        assert "verify_url" in calc_data["citation"]
+        assert "canonical_url" in calc_data["citation"]
 
 
 def test_a2a_input_required_fallback_for_unstructured_text() -> None:

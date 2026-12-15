@@ -1,0 +1,87 @@
+name: Deploy MCP Bare-Metal
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-mcp-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main')
+    steps:
+      - name: Detect configured deploy transport
+        id: cfg
+        env:
+          HAS_HOST: ${{ secrets.VPS_HOST != '' }}
+          HAS_USER: ${{ secrets.VPS_USER != '' }}
+          HAS_KEY: ${{ secrets.VPS_SSH_KEY != '' }}
+          HAS_WEBHOOK_URL: ${{ secrets.WEBHOOK_URL != '' }}
+          HAS_WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET != '' }}
+        run: |
+          if [ "$HAS_HOST" = "true" ] && [ "$HAS_USER" = "true" ] && [ "$HAS_KEY" = "true" ]; then
+            echo "mode=ssh" >> "$GITHUB_OUTPUT"
+          elif [ "$HAS_WEBHOOK_URL" = "true" ] && [ "$HAS_WEBHOOK_SECRET" = "true" ]; then
+            echo "mode=webhook" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error title=Bare-Metal MCP Deploy Not Configured::Configure VPS_HOST/VPS_USER/VPS_SSH_KEY (optional VPS_MCP_PATH, VPS_PORT) or WEBHOOK_URL/WEBHOOK_SECRET in GitHub Actions secrets."
+            exit 1
+          fi
+
+      - name: Deploy via SSH (runs deploy/deploy.sh)
+        if: steps.cfg.outputs.mode == 'ssh'
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          VPS_MCP_PATH: ${{ secrets.VPS_MCP_PATH || '/opt/toolbox24-mcp' }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          envs: VPS_MCP_PATH,TARGET_SHA
+          script: |
+            set -euo pipefail
+            cd "$VPS_MCP_PATH"
+            bash deploy/deploy.sh --rev "$TARGET_SHA"
+
+      - name: Deploy via signed Webhook (triggers /_cicd/webhook/mcp)
+        if: steps.cfg.outputs.mode == 'webhook'
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          TARGET_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          PAYLOAD=$(printf '{"ref":"refs/heads/main","after":"%s"}' "$TARGET_SHA")
+          SIG="sha256=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | sed 's/^.* //')"
+          curl -fsS -X POST "$WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: push" \
+            -H "X-Hub-Signature-256: $SIG" \
+            -d "$PAYLOAD"
+
+      - name: Verify live public MCP endpoint (https://www.toolbox24.org/mcp)
+        run: |
+          for i in $(seq 1 10); do
+            RESP=$(curl -fsS --max-time 10 -X POST "https://www.toolbox24.org/mcp" \
+              -H "Content-Type: application/json" \
+              -H "Accept: application/json, text/event-stream" \
+              -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"github-deploy-verify","version":"1.0"}}}' || true)
+            if printf '%s' "$RESP" | grep -q '"serverInfo"'; then
+              echo "Public MCP endpoint verified cleanly."
+              exit 0
+            fi
+            sleep 3
+          done
+          echo "::error title=Public MCP Healthcheck Failed::https://www.toolbox24.org/mcp did not return a valid initialize response."
+          exit 1

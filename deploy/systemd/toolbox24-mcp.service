@@ -1,0 +1,18 @@
+[Unit]
+Description=ToolBox24 MCP Streamable HTTP Server
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/toolbox24-mcp
+Environment=TOOLBOX24_LIVE_RATES=1
+ExecStart=/opt/toolbox24-mcp/.venv/bin/toolbox24-mcp --transport http --host 127.0.0.1 --port 8765
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
