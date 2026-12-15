@@ -13,7 +13,7 @@ import sqlite3
 from fractions import Fraction
 from typing import Any
 
-SCHEMA_VERSION = "0.4.1"
+SCHEMA_VERSION = "0.4.22"
 
 # Exact NIST SP 811 lbf/in²: (0.45359237 kg * 9.80665 m/s²) / (0.0254 m)² = 8896443230521 / 1290320000 Pa
 _PSI_FACTOR = Fraction(8896443230521, 1290320000)

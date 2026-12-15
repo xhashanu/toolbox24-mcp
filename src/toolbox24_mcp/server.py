@@ -386,6 +386,9 @@ def create_server(
     ) -> ConvertResult:
         """Convert a single quantity between compatible units with exact SI proof and citation."""
         cfg = _resolve_request_config(ctx)
+        effective_pair_mode = (
+            "strict" if cfg.source == "header:X-Toolbox24-Categories" else cfg.inactive_pair_mode
+        )
         units_mod = importlib.import_module("toolbox24_mcp.engines.units")
         raw_val: float | str = value_exact_str if value_exact_str is not None and value_exact_str.strip() else value
         res = units_mod.convert_units(
@@ -397,7 +400,7 @@ def create_server(
             include_proof=include_proof,
             index=idx,
             active_categories=cfg.active_categories,
-            inactive_pair_mode=cfg.inactive_pair_mode,
+            inactive_pair_mode=effective_pair_mode,
         )
         return ConvertResult(**res)
 

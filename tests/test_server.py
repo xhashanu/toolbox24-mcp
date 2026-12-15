@@ -394,3 +394,17 @@ def test_http_stateless_header_scoping_and_immutable_tool_manager(tmp_path, monk
             assert http_srv._tool_manager.get_tool("search_tools").description == initial_search_desc
             list_after = _mcp_post(client, "tools/list", {}, req_id=999)
             assert list_after["result"]["tools"] == list_msg["result"]["tools"]
+
+            # Out-of-scope convert_units with X-Toolbox24-Categories must fail with isError=True
+            scoped_err = _mcp_post(
+                client,
+                "tools/call",
+                {
+                    "name": "convert_units",
+                    "arguments": {"value": 10, "from_unit": "bar", "to_unit": "psi"},
+                },
+                req_id=1000,
+                extra_headers={"X-Toolbox24-Categories": "length"},
+            )
+            assert scoped_err["result"]["isError"] is True
+            assert "inactive" in scoped_err["result"]["content"][0]["text"].lower()

@@ -227,8 +227,10 @@ def test_datasets_iapws_colebrook_awg_sellmeier_codata():
 def test_catalog_sha256_integrity_contract(catalog_index: CatalogIndex):
     from catalog_postprocess import SCHEMA_VERSION, compute_catalog_sha256
 
+    from toolbox24_mcp import __version__
+
     integrity = catalog_index.get_catalog_integrity()
-    assert integrity["schema_version"] == SCHEMA_VERSION == "0.4.1"
+    assert integrity["schema_version"] == SCHEMA_VERSION == __version__
     assert len(integrity["catalog_sha256"]) == 64
 
     conn = sqlite3.connect(str(catalog_index.db_path))

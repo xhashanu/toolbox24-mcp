@@ -27,7 +27,7 @@ const packageSpec =
     ? `toolbox24-mcp==${versionOverride}`
     : pkgVersion
       ? `toolbox24-mcp==${pkgVersion}`
-      : "toolbox24-mcp>=0.4.1,<1.0.0");
+      : "toolbox24-mcp>=0.4.22,<1.0.0");
 
 // Detect whether we are running interactive CLI subcommands/flags vs stdio MCP JSON-RPC mode
 const _CLI_SUBCOMMANDS = new Set(["setup", "status", "enable", "disable", "--version", "-V", "--help", "-h"]);

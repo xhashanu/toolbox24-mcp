@@ -98,3 +98,29 @@ def test_http_app_health_and_mcp_endpoint():
         assert body["status"] == "ok"
         assert body["transport"] == "streamable-http"
         assert body["categories"] == 93
+
+
+def test_public_http_cors_preflight_and_well_known_server_card(monkeypatch):
+    from toolbox24_mcp import __version__
+
+    monkeypatch.setenv("TOOLBOX24_PUBLIC_HTTP", "1")
+    monkeypatch.delenv("TOOLBOX24_ALLOWED_ORIGINS", raising=False)
+    app = create_http_app()
+    with TestClient(app) as client:
+        preflight = client.options(
+            "/mcp",
+            headers={
+                "Origin": "https://claude.ai",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,mcp-session-id,x-toolbox24-categories",
+            },
+        )
+        assert preflight.status_code == 204
+        assert preflight.headers.get("access-control-allow-origin") == "https://claude.ai"
+        assert "X-Toolbox24-Categories" in (preflight.headers.get("access-control-allow-headers") or "")
+
+        card = client.get("/.well-known/mcp.json", headers={"Origin": "https://claude.ai"})
+        assert card.status_code == 200
+        payload = card.json()
+        assert payload["serverInfo"]["version"] == __version__
+        assert len(payload["tools"]) == 7

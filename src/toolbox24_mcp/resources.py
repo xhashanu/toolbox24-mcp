@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import json
 from collections.abc import Callable
@@ -47,6 +48,9 @@ def register_resources(
             }
         )
 
+    cached_categories_json: str | None = None
+    cached_bridges_json: str | None = None
+
     @server.resource(
         "toolbox24://categories",
         name="categories_index",
@@ -55,40 +59,37 @@ def register_resources(
         mime_type="application/json",
     )
     def resource_categories() -> str:
-        all_cats = index.get_all_categories()
-        return _json_dumps(
-            {
-                "total_categories": len(all_cats),
-                "groups": [
-                    {"group": g, "short_label": GROUP_SHORT_LABELS.get(g, g)}
-                    for g in GROUP_ORDER
-                ],
-                "packs": PACKS,
-                "categories": [
-                    {
-                        "slug": c["slug"],
-                        "name": c["name"],
-                        "discipline_group": c["discipline_group"],
-                        "kind": c["kind"],
-                        "coherent_si_unit": c["coherent_si_unit"],
-                        "isq_dimension": c["isq_dimension"],
-                        "iso_standard": c["iso_standard"],
-                        "unit_count": c["unit_count"],
-                        "bridge_id": c["bridge_id"],
-                    }
-                    for c in all_cats
-                ],
-            }
-        )
+        nonlocal cached_categories_json
+        if cached_categories_json is None:
+            all_cats = index.get_all_categories()
+            cached_categories_json = _json_dumps(
+                {
+                    "total_categories": len(all_cats),
+                    "groups": [
+                        {"group": g, "short_label": GROUP_SHORT_LABELS.get(g, g)}
+                        for g in GROUP_ORDER
+                    ],
+                    "packs": PACKS,
+                    "categories": [
+                        {
+                            "slug": c["slug"],
+                            "name": c["name"],
+                            "discipline_group": c["discipline_group"],
+                            "kind": c["kind"],
+                            "coherent_si_unit": c["coherent_si_unit"],
+                            "isq_dimension": c["isq_dimension"],
+                            "iso_standard": c["iso_standard"],
+                            "unit_count": c["unit_count"],
+                            "bridge_id": c["bridge_id"],
+                        }
+                        for c in all_cats
+                    ],
+                }
+            )
+        return cached_categories_json
 
-    @server.resource(
-        "toolbox24://categories/{slug}",
-        name="category_units",
-        title="Category Units & Factors",
-        description="Full unit table, symbols, exact SI factors/offsets, aliases, and coupled bridge for a category.",
-        mime_type="application/json",
-    )
-    def resource_category_units(slug: str) -> str:
+    @functools.lru_cache(maxsize=128)
+    def _cached_category_units(slug: str) -> str:
         cat = index.get_category(slug)
         if cat is None:
             return _json_dumps({"error": f"Unknown category: {slug!r}"})
@@ -114,6 +115,16 @@ def register_resources(
         )
 
     @server.resource(
+        "toolbox24://categories/{slug}",
+        name="category_units",
+        title="Category Units & Factors",
+        description="Full unit table, symbols, exact SI factors/offsets, aliases, and coupled bridge for a category.",
+        mime_type="application/json",
+    )
+    def resource_category_units(slug: str) -> str:
+        return _cached_category_units(slug)
+
+    @server.resource(
         "toolbox24://bridges",
         name="bridges_index",
         title="78 Engineering Bridges Manifest",
@@ -121,8 +132,11 @@ def register_resources(
         mime_type="application/json",
     )
     def resource_bridges() -> str:
-        bridges = index.get_all_bridges()
-        return _json_dumps({"total_bridges": len(bridges), "bridges": bridges})
+        nonlocal cached_bridges_json
+        if cached_bridges_json is None:
+            bridges = index.get_all_bridges()
+            cached_bridges_json = _json_dumps({"total_bridges": len(bridges), "bridges": bridges})
+        return cached_bridges_json
 
     @server.resource(
         "toolbox24://bridges/{bridge_id}",

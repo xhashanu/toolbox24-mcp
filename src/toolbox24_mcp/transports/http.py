@@ -123,7 +123,8 @@ def _parse_allowed_origins(allowed_origins: list[str] | None) -> tuple[bool, fro
         return False, frozenset(parts)
 
     if os.environ.get("TOOLBOX24_PUBLIC_HTTP", "").strip() == "1":
-        return False, frozenset({"https://www.toolbox24.org", "https://glama.ai"})
+        # Public unauthenticated HTTPS MCP endpoint: permit browser-based MCP clients (Claude, ChatGPT, Glama, Inspector)
+        return True, frozenset()
 
     # Default local-safe mode: allow loopback origins only (requests without Origin still pass)
     return False, frozenset()
@@ -454,48 +455,52 @@ def create_http_app(
             }
         )
 
+    cached_server_card: dict[str, Any] | None = None
+
     async def server_card_endpoint(_request: Request) -> JSONResponse:
-        tools_list = await server.list_tools()
-        total_catalog = int(integrity.get("total_catalog_tools") or 140196)
-        payload = {
-            "serverInfo": {
-                "name": "toolbox24-mcp",
-                "version": __version__,
-                "title": "ToolBox24 Metrology & Engineering MCP Server",
-                "description": (
-                    f"ISO 80000 / NIST SP 811 scientific unit converter ({total_catalog:,}+ tools across "
-                    f"{total_categories} categories), 78 Engineering Bridges, and 97 scientific calculators."
-                ),
-            },
-            "endpoint": "https://www.toolbox24.org/mcp",
-            "transport": {
-                "type": "streamable-http",
+        nonlocal cached_server_card
+        if cached_server_card is None:
+            tools_list = await server.list_tools()
+            total_catalog = int(integrity.get("total_catalog_tools") or 140196)
+            cached_server_card = {
+                "serverInfo": {
+                    "name": "toolbox24-mcp",
+                    "version": __version__,
+                    "title": "ToolBox24 Metrology & Engineering MCP Server",
+                    "description": (
+                        f"ISO 80000 / NIST SP 811 scientific unit converter ({total_catalog:,}+ tools across "
+                        f"{total_categories} categories), 78 Engineering Bridges, and 97 scientific calculators."
+                    ),
+                },
                 "endpoint": "https://www.toolbox24.org/mcp",
-            },
-            "authentication": {
-                "required": False,
-                "type": "none",
-                "documentation": "https://www.toolbox24.org/auth.md",
-            },
-            "capabilities": {
-                "tools": {"listChanged": False},
-                "resources": {"subscribe": False, "listChanged": False},
-                "prompts": {"listChanged": False},
-            },
-            "tools": [
-                {
-                    "name": t.name,
-                    "title": t.title,
-                    "description": (t.description or "").split(".")[0].strip() + ".",
-                }
-                for t in tools_list
-            ],
-            "schema_version": integrity.get("schema_version"),
-            "catalog_sha256": integrity.get("catalog_sha256"),
-            "documentationUrl": "https://www.toolbox24.org/llms.txt",
-        }
+                "transport": {
+                    "type": "streamable-http",
+                    "endpoint": "https://www.toolbox24.org/mcp",
+                },
+                "authentication": {
+                    "required": False,
+                    "type": "none",
+                    "documentation": "https://www.toolbox24.org/auth.md",
+                },
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
+                },
+                "tools": [
+                    {
+                        "name": t.name,
+                        "title": t.title,
+                        "description": (t.description or "").split(".")[0].strip() + ".",
+                    }
+                    for t in tools_list
+                ],
+                "schema_version": integrity.get("schema_version"),
+                "catalog_sha256": integrity.get("catalog_sha256"),
+                "documentationUrl": "https://www.toolbox24.org/llms.txt",
+            }
         return JSONResponse(
-            payload,
+            cached_server_card,
             headers={"Cache-Control": "public, max-age=300"},
         )
 

@@ -144,8 +144,9 @@ def test_stdio_end_to_end_protocol_resources_batch_pipeline_and_self_correcting_
     # 3. Resources list & read catalog/meta
     uris = [r["uri"] for r in responses[3]["result"]["resources"]]
     assert "toolbox24://catalog/meta" in uris
+    from toolbox24_mcp import __version__
     meta_doc = json.loads(responses[4]["result"]["contents"][0]["text"])
-    assert meta_doc["schema_version"] == "0.4.1"
+    assert meta_doc["schema_version"] == __version__
     assert len(meta_doc["catalog_sha256"]) == 64
 
     # 4. get_tool_schema("converter:pressure") works cleanly
@@ -175,12 +176,13 @@ def test_http_security_origin_guard_body_cap_and_healthz():
     with CatalogIndex(mode="http") as idx:
         app = create_http_app(index=idx, max_body_bytes=4096)
         with TestClient(app) as client:
+            from toolbox24_mcp import __version__
             # 1. /healthz exposes catalog_sha256 & metrics
             hz = client.get("/healthz")
             assert hz.status_code == 200
             hdata = hz.json()
             assert hdata["status"] == "ok"
-            assert hdata["schema_version"] == "0.4.1"
+            assert hdata["schema_version"] == __version__
             assert len(hdata["catalog_sha256"]) == 64
             assert "metrics" in hdata
 
@@ -191,7 +193,7 @@ def test_http_security_origin_guard_body_cap_and_healthz():
                 assert card_resp.headers.get("access-control-allow-origin") == "*"
                 assert "max-age=300" in (card_resp.headers.get("cache-control") or "")
                 card = card_resp.json()
-                assert card["serverInfo"]["version"] == "0.4.1"
+                assert card["serverInfo"]["version"] == __version__
                 assert card["endpoint"] == "https://www.toolbox24.org/mcp"
                 assert len(card["tools"]) == 7
                 assert any(t["name"] == "resolve_unit_symbol" for t in card["tools"])
