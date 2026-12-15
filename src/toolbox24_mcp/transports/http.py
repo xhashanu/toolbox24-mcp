@@ -23,6 +23,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from toolbox24_mcp import __version__
 from toolbox24_mcp.index.search import CatalogIndex
 from toolbox24_mcp.server import create_server
+from toolbox24_mcp.transports.a2a import make_a2a_handlers
 
 _DEFAULT_RATE_LIMIT_REQUESTS = int(os.environ.get("TOOLBOX24_RATE_LIMIT_REQUESTS", "120"))
 _DEFAULT_RATE_LIMIT_WINDOW = float(os.environ.get("TOOLBOX24_RATE_LIMIT_WINDOW", "60"))
@@ -173,6 +174,11 @@ def create_http_app(
             }
         )
 
+    a2a_card_endpoint, a2a_rpc_endpoint = make_a2a_handlers(
+        http_index=http_index,
+        disable_network_checkers=disable_network_checkers,
+    )
+
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         async with server.session_manager.run():
@@ -181,6 +187,8 @@ def create_http_app(
     app: Any = Starlette(
         routes=[
             Route("/health", health_endpoint, methods=["GET"]),
+            Route("/a2a", a2a_card_endpoint, methods=["GET"]),
+            Route("/a2a", a2a_rpc_endpoint, methods=["POST"]),
             Mount("/", app=mcp_app),
         ],
         lifespan=lifespan,
@@ -199,10 +207,11 @@ def create_http_app(
             "X-Toolbox24-Categories",
             "Mcp-Session-Id",
             "MCP-Protocol-Version",
+            "A2A-Version",
             "Content-Type",
             "Authorization",
         ],
-        expose_headers=["Mcp-Session-Id"],
+        expose_headers=["Mcp-Session-Id", "A2A-Version"],
     )
     return app
 
