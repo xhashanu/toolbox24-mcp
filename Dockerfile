@@ -1,4 +1,4 @@
-FROM ghcr.io/astral-sh/uv:0.6.6-python3.12-bookworm-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.9.30-python3.12-bookworm-slim AS builder
 
 WORKDIR /build
 ENV UV_COMPILE_BYTECODE=1 \
