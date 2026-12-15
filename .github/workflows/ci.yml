@@ -18,7 +18,36 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --group dev
       - run: uv run ruff check .
+      - run: uv run pytest tests/test_mcp_tdqs_compliance.py -q
       - run: uv run pytest -q
+      - name: Wheel build, SQLite integrity & MCP stdio protocol smoke test
+        if: matrix.python-version == '3.12'
+        run: |
+          uv build
+          uv run python - <<'PY'
+          import glob, json, pathlib, sqlite3, sys, tempfile, tomllib, zipfile
+          sys.path.insert(0, "scripts")
+          from catalog_postprocess import compute_catalog_sha256
+
+          pyproject_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))["project"]["version"]
+          srv = json.loads(pathlib.Path("server.json").read_text("utf-8"))
+          assert 1 <= len(srv["description"]) <= 100, f"server.json description exceeds 100 chars: {len(srv['description'])}"
+          assert srv["remotes"][0]["url"] == "https://www.toolbox24.org/mcp", srv["remotes"]
+
+          whl = glob.glob("dist/toolbox24_mcp-*.whl")[0]
+          with zipfile.ZipFile(whl) as zf, tempfile.TemporaryDirectory() as td:
+              db_path = pathlib.Path(td) / "catalog.sqlite"
+              db_path.write_bytes(zf.read("toolbox24_mcp/index/catalog.sqlite"))
+              conn = sqlite3.connect(str(db_path))
+              meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+              actual = compute_catalog_sha256(conn)
+              conn.close()
+          assert meta.get("schema_version") == pyproject_ver, f"Wheel schema_version {meta.get('schema_version')!r} != {pyproject_ver!r}"
+          assert meta.get("catalog_sha256") == actual, "Wheel catalog_sha256 mismatch"
+          print(f"Verified wheel {whl}: schema_version={meta['schema_version']}, sha256={actual[:12]}...")
+          PY
+          uvx --from dist/toolbox24_mcp-*.whl toolbox24-mcp --version
+          uvx --from dist/toolbox24_mcp-*.whl toolbox24-mcp status
       - name: Validate bare-metal deploy shell scripts
         run: |
           for sf in deploy/*.sh; do

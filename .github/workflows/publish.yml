@@ -45,11 +45,53 @@ jobs:
           unique = set(versions.values())
           if len(unique) != 1:
               raise SystemExit(f"Version mismatch detected: {versions}")
-          print(f"Verified version parity: {pyproject_ver}")
+          # Verify server.json Official MCP Registry schema constraints (<=100 char description & canonical URL)
+          desc = srv.get("description", "")
+          assert 1 <= len(desc) <= 100, f"server.json description length {len(desc)} exceeds 100-char MCP Registry limit"
+          remotes = srv.get("remotes") or []
+          assert remotes and remotes[0].get("url") == "https://www.toolbox24.org/mcp", (
+              f"server.json remote URL must be https://www.toolbox24.org/mcp (got {remotes!r})"
+          )
+          # Verify mcp-name verification tokens in both READMEs and Dockerfile
+          for readme_path in ("README.md", "packages/npm/README.md"):
+              assert "mcp-name: org.toolbox24/mcp" in pathlib.Path(readme_path).read_text("utf-8"), (
+                  f"Missing mcp-name verification token in {readme_path}"
+              )
+          assert 'io.modelcontextprotocol.server.name="org.toolbox24/mcp"' in pathlib.Path("Dockerfile").read_text("utf-8")
+          # Verify catalog_sha256 integrity
+          import sqlite3, sys
+          sys.path.insert(0, "scripts")
+          from catalog_postprocess import compute_catalog_sha256
+          conn = sqlite3.connect("src/toolbox24_mcp/index/catalog.sqlite")
+          stored = dict(conn.execute("SELECT key, value FROM meta").fetchall()).get("catalog_sha256", "")
+          actual = compute_catalog_sha256(conn)
+          conn.close()
+          assert stored and stored == actual, f"Catalog SHA-256 mismatch: stored={stored!r} actual={actual!r}"
+          print(f"Verified version parity ({pyproject_ver}), registry tokens, and catalog_sha256 ({actual[:12]}...)")
           PY
       - run: uv run ruff check .
       - run: uv run pytest -q
       - run: uv build
+      - name: Verify built wheel bundles patched catalog.sqlite
+        run: |
+          uv run python - <<'PY'
+          import glob, pathlib, sqlite3, sys, tempfile, tomllib, zipfile
+          sys.path.insert(0, "scripts")
+          from catalog_postprocess import compute_catalog_sha256
+
+          pyproject_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text("utf-8"))["project"]["version"]
+          whl = glob.glob("dist/toolbox24_mcp-*.whl")[0]
+          with zipfile.ZipFile(whl) as zf, tempfile.TemporaryDirectory() as td:
+              db_path = pathlib.Path(td) / "catalog.sqlite"
+              db_path.write_bytes(zf.read("toolbox24_mcp/index/catalog.sqlite"))
+              conn = sqlite3.connect(str(db_path))
+              meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+              actual = compute_catalog_sha256(conn)
+              conn.close()
+          assert meta.get("schema_version") == pyproject_ver, f"Wheel schema_version {meta.get('schema_version')!r} != {pyproject_ver!r}"
+          assert meta.get("catalog_sha256") == actual, "Wheel catalog_sha256 mismatch"
+          print(f"Verified wheel {whl} catalog.sqlite ({meta['schema_version']}, {actual[:12]}...)")
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -90,6 +132,19 @@ jobs:
         run: npm test
       - name: Verify npm tarball contents
         run: npm pack --dry-run
+      - name: Wait for PyPI release propagation before publishing pinned npm wrapper
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          for i in $(seq 1 18); do
+            if curl -fsS "https://pypi.org/pypi/toolbox24-mcp/${VERSION}/json" > /dev/null; then
+              echo "PyPI release toolbox24-mcp==${VERSION} is live on CDN."
+              exit 0
+            fi
+            echo "Waiting for PyPI propagation (${i}/18)..."
+            sleep 5
+          done
+          echo "::error title=PyPI Propagation Timeout::toolbox24-mcp==${VERSION} did not appear on PyPI within 90s."
+          exit 1
       - name: Publish @toolbox24/mcp to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

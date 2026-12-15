@@ -59,9 +59,9 @@ def execute(func_name: str, params: dict[str, Any], *, context: dict[str, Any] |
 
         val = str(params.get("color", params.get("value", "#2563eb")))
         return {
-            "hex": units.convert_color(val, "hex", "hex")["value"],
-            "rgb": units.convert_color(val, "hex", "rgb")["value"],
-            "hsl": units.convert_color(val, "hex", "hsl")["value"],
+            "hex": units.convert_color(val, "hex", "hex")[0],
+            "rgb": units.convert_color(val, "hex", "rgb")[0],
+            "hsl": units.convert_color(val, "hex", "hsl")[0],
         }
     if func_name == "youtube_thumbnail_downloader":
         raw = str(params.get("url", params.get("video_id", ""))).strip()

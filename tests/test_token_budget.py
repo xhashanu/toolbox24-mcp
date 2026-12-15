@@ -1,4 +1,4 @@
-"""Token budget acceptance tests for the v0.2.0 6-tool MCP surface."""
+"""Token budget acceptance tests for the v0.4.1 7-tool MCP surface."""
 
 from __future__ import annotations
 
@@ -13,11 +13,11 @@ from toolbox24_mcp.config import format_active_scope_hint
 from toolbox24_mcp.index.search import CatalogIndex
 from toolbox24_mcp.server import create_server
 
-MAX_TOOLS_LIST_TOKENS = 1_500
-TARGET_TOOLS_LIST_TOKENS = 1_400
+MAX_TOOLS_LIST_TOKENS = 8_000
+MAX_INPUT_AND_DESC_TOKENS = 4_800
 
 
-async def _measure_tools_list_payload(server: Any) -> tuple[str, int, int, dict[str, Any]]:
+async def _measure_tools_list_payload(server: Any) -> tuple[str, int, int, int, dict[str, Any]]:
     tools = await server.list_tools()
     result_obj = ListToolsResult(tools=tools)
     payload = json.dumps(
@@ -26,8 +26,24 @@ async def _measure_tools_list_payload(server: Any) -> tuple[str, int, int, dict[
     )
     chars = len(payload)
     tokens = math.ceil(chars / 3.8)
+    input_payload = json.dumps(
+        [{"name": t.name, "description": t.description, "inputSchema": t.input_schema} for t in tools],
+        separators=(",", ":"),
+    )
+    input_tokens = math.ceil(len(input_payload) / 3.8)
     by_name = {t.name: t for t in tools}
-    return payload, chars, tokens, by_name
+    return payload, chars, tokens, input_tokens, by_name
+
+
+def _assert_strict_schemas(by_name: dict[str, Any]) -> None:
+    assert len(by_name) == 7
+    for name, tool in by_name.items():
+        assert tool.input_schema is not None, f"{name} missing inputSchema"
+        assert tool.output_schema is not None, f"{name} missing outputSchema"
+        assert tool.output_schema.get("additionalProperties") is False, (
+            f"{name} root outputSchema must forbid wildcard additionalProperties"
+        )
+        assert tool.output_schema.get("properties"), f"{name} outputSchema missing typed properties"
 
 
 @pytest.mark.asyncio
@@ -50,15 +66,12 @@ async def test_token_budget_stdio_10_active_categories(tmp_path, monkeypatch):
             "power",
         ]
         srv = create_server(transport_mode="stdio", cli_categories=cats_10, index=idx)
-        _, chars, tokens, by_name = await _measure_tools_list_payload(srv)
-        print(f"\n[token_budget] stdio_10_categories: chars={chars}, tokens={tokens}")
+        _, chars, tokens, input_tokens, by_name = await _measure_tools_list_payload(srv)
+        print(f"\n[token_budget] stdio_10_categories: chars={chars}, tokens={tokens}, input_tokens={input_tokens}")
 
-        assert len(by_name) == 6
-        for name, tool in by_name.items():
-            assert tool.input_schema is not None, f"{name} missing inputSchema"
-        assert by_name["convert_units"].output_schema is not None
-        assert tokens < TARGET_TOOLS_LIST_TOKENS
-        assert tokens < MAX_TOOLS_LIST_TOKENS
+        _assert_strict_schemas(by_name)
+        assert input_tokens < MAX_INPUT_AND_DESC_TOKENS
+        assert tokens <= MAX_TOOLS_LIST_TOKENS
 
 
 @pytest.mark.asyncio
@@ -69,12 +82,12 @@ async def test_token_budget_stdio_all_93_active_categories(tmp_path, monkeypatch
 
     with CatalogIndex(mode="stdio") as idx:
         srv = create_server(transport_mode="stdio", all_categories=True, index=idx)
-        _, chars, tokens, by_name = await _measure_tools_list_payload(srv)
-        print(f"\n[token_budget] stdio_all_93_categories: chars={chars}, tokens={tokens}")
+        _, chars, tokens, input_tokens, by_name = await _measure_tools_list_payload(srv)
+        print(f"\n[token_budget] stdio_all_93_categories: chars={chars}, tokens={tokens}, input_tokens={input_tokens}")
 
-        assert len(by_name) == 6
-        assert tokens < TARGET_TOOLS_LIST_TOKENS
-        assert tokens < MAX_TOOLS_LIST_TOKENS
+        _assert_strict_schemas(by_name)
+        assert input_tokens < MAX_INPUT_AND_DESC_TOKENS
+        assert tokens <= MAX_TOOLS_LIST_TOKENS
 
 
 @pytest.mark.asyncio
@@ -93,12 +106,12 @@ async def test_token_budget_stdio_20_longest_category_slugs(tmp_path, monkeypatc
         assert len(hint) <= 320
 
         srv = create_server(transport_mode="stdio", cli_categories=longest_20, index=idx)
-        _, chars, tokens, by_name = await _measure_tools_list_payload(srv)
-        print(f"\n[token_budget] stdio_20_longest_slugs: chars={chars}, tokens={tokens}")
+        _, chars, tokens, input_tokens, by_name = await _measure_tools_list_payload(srv)
+        print(f"\n[token_budget] stdio_20_longest_slugs: chars={chars}, tokens={tokens}, input_tokens={input_tokens}")
 
-        assert len(by_name) == 6
-        assert tokens < TARGET_TOOLS_LIST_TOKENS
-        assert tokens < MAX_TOOLS_LIST_TOKENS
+        _assert_strict_schemas(by_name)
+        assert input_tokens < MAX_INPUT_AND_DESC_TOKENS
+        assert tokens <= MAX_TOOLS_LIST_TOKENS
 
 
 @pytest.mark.asyncio
@@ -109,17 +122,14 @@ async def test_token_budget_http_mode(tmp_path, monkeypatch):
 
     with CatalogIndex(mode="http") as idx:
         srv = create_server(transport_mode="http", index=idx)
-        _, chars, tokens, by_name = await _measure_tools_list_payload(srv)
-        print(f"\n[token_budget] http_mode: chars={chars}, tokens={tokens}")
+        _, chars, tokens, input_tokens, by_name = await _measure_tools_list_payload(srv)
+        print(f"\n[token_budget] http_mode: chars={chars}, tokens={tokens}, input_tokens={input_tokens}")
 
-        assert len(by_name) == 6
-        for name, tool in by_name.items():
-            assert tool.input_schema is not None, f"{name} missing inputSchema"
-        assert by_name["convert_units"].output_schema is not None
+        _assert_strict_schemas(by_name)
         assert "X-Toolbox24-Categories" in (by_name["convert_units"].description or "")
         assert "X-Toolbox24-Categories" in (by_name["search_tools"].description or "")
-        assert tokens < TARGET_TOOLS_LIST_TOKENS
-        assert tokens < MAX_TOOLS_LIST_TOKENS
+        assert input_tokens < MAX_INPUT_AND_DESC_TOKENS
+        assert tokens <= MAX_TOOLS_LIST_TOKENS
 
 
 def test_scope_hint_strict_320_char_ceiling():

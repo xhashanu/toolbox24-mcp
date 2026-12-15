@@ -78,8 +78,8 @@ AGENT_CARD: dict[str, Any] = {
             "id": "tool-search",
             "name": "ToolBox24 Tool & Category Discovery",
             "description": (
-                "Search 118,000+ ToolBox24 unit converters, engineering calculators, and developer "
-                "utilities by keyword and return canonical verification URLs."
+                "Search 140,000+ ToolBox24 unit converters, 78 Engineering Bridges, 97 scientific and "
+                "engineering calculators, and 175 developer utilities by keyword and return canonical verification URLs."
             ),
             "tags": ["search", "discovery", "catalog"],
         },

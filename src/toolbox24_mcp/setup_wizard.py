@@ -245,10 +245,10 @@ def register_client_config(spec: ClientSpec, *, use_npx: bool = False) -> Path:
 
 
 def estimate_prompt_tokens(active_categories: set[str], all_cats_meta: list[dict[str, Any]]) -> int:
-    """Fast deterministic estimate of full tools/list prompt overhead."""
+    """Fast deterministic estimate of full 7-tool strict-schema tools/list prompt overhead."""
     hint = format_active_scope_hint(active_categories, all_cats_meta)
-    # Base 6-tool JSON payload (~4,550 chars) + 2x scope hint (convert_units + search_tools)
-    approx_chars = 4550 + 2 * len(hint)
+    # Base 7-tool strict outputSchema JSON payload (~27,710 chars) + 2x scope hint (convert_units + search_tools)
+    approx_chars = 27710 + 2 * len(hint)
     return int((approx_chars + 3.79) // 3.8)
 
 

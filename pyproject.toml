@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "toolbox24-mcp"
-version = "0.3.0"
+version = "0.4.1"
 description = "ISO 80000 & NIST SP 811 scientific unit converter, engineering bridges, and metrology MCP server"
 readme = "README.md"
 license = { text = "MIT" }
@@ -27,11 +27,14 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://www.toolbox24.org"
+"MCP Endpoint" = "https://www.toolbox24.org/mcp"
+Glama = "https://glama.ai/mcp/servers/@xhashanu/toolbox24-mcp"
 Repository = "https://github.com/xhashanu/toolbox24-mcp"
 Issues = "https://github.com/xhashanu/toolbox24-mcp/issues"
 
 [project.optional-dependencies]
 media = ["pillow>=11.0.0"]
+thermo = ["CoolProp>=6.6.0"]
 hosted = ["pillow>=11.0.0", "redis>=5.0.0"]
 
 [project.scripts]
@@ -41,7 +44,7 @@ toolbox24-mcp = "toolbox24_mcp.cli:main"
 packages = ["src/toolbox24_mcp"]
 
 [dependency-groups]
-dev = ["pytest>=8.0.0", "pytest-asyncio>=0.24.0", "ruff>=0.8.0"]
+dev = ["hypothesis>=6.100.0", "pytest>=8.0.0", "pytest-asyncio>=0.24.0", "ruff>=0.8.0"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

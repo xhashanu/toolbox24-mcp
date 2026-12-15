@@ -22,11 +22,21 @@ from typing import TYPE_CHECKING, Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from toolbox24_mcp.errors import (
+    raise_dimensional_mismatch_error,
+    raise_unknown_unit_error,
+)
+
 if TYPE_CHECKING:
     from toolbox24_mcp.index.search import CatalogIndex
 
 # High-precision decimal context for exact formatting
 getcontext().prec = 60
+
+MAX_NUMERIC_STR_LEN = 64
+MAX_ABS_EXPONENT = 300
+MAX_BATCH_ITEMS = 100
+_EXP_RE = re.compile(r"[eE]([+-]?\d+)")
 
 _RADIX_DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 _CURRENCY_CACHE_TTL_SECONDS = 86_400
@@ -35,6 +45,8 @@ _CURRENCY_CACHE_TTL_SECONDS = 86_400
 _PAIR_TIE_BREAKERS: dict[frozenset[str], str] = {
     frozenset({"temperature", "temperature-interval"}): "temperature",
     frozenset({"frequency", "velocity-angular"}): "frequency",
+    frozenset({"length", "typography"}): "length",
+    frozenset({"volume", "volume-dry"}): "volume",
 }
 
 # CSS / Iris named colors: name -> (hex_no_hash, rgb_csv, hsl_csv, hsv_csv)
@@ -196,20 +208,54 @@ def _get_default_index() -> CatalogIndex:
     return CatalogIndex()
 
 
+def _count_string_sigfigs(raw_str: str) -> int | None:
+    """Count significant figures ONLY from an explicit string numeric literal."""
+    s = raw_str.strip()
+    if not s or "/" in s:
+        return None
+    mantissa = s.lstrip("+-").lower().split("e")[0]
+    if "." in mantissa:
+        stripped = mantissa.replace(".", "").lstrip("0")
+        return len(stripped) if stripped else 1
+    stripped = mantissa.lstrip("0").rstrip("0")
+    return len(stripped) if stripped else 1
+
+
 def parse_number(value: float | str) -> Fraction:
-    """Parse an int, float, decimal/scientific string, or rational 'a/b' into an exact Fraction."""
+    """Parse an int, float, decimal/scientific string, or rational 'a/b' into an exact Fraction.
+
+    Enforces pre-compute DoS guards (string length <= 64, finite, |exponent| <= 300)
+    before Decimal/Fraction construction.
+    """
     if isinstance(value, bool):
         raise ToolError(f"Numeric value expected, got boolean {value!r}.")
     if isinstance(value, int):
+        if value != 0 and abs(value) > 10**MAX_ABS_EXPONENT:
+            raise ToolError(f"Numeric magnitude exceeds exponent limit (1e{MAX_ABS_EXPONENT}).")
         return Fraction(value)
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ToolError(f"Input value must be finite, got {value!r}.")
+        if value != 0.0 and abs(math.log10(abs(value))) > 309:
+            raise ToolError(f"Numeric magnitude exceeds exponent limit (1e{MAX_ABS_EXPONENT}).")
         return Fraction(Decimal(str(value)))
     if isinstance(value, str):
         raw = value.strip()
         if not raw:
             raise ToolError("Input numeric value cannot be empty.")
+        if len(raw) > MAX_NUMERIC_STR_LEN:
+            raise ToolError(
+                f"Numeric input string length ({len(raw)}) exceeds maximum allowed ({MAX_NUMERIC_STR_LEN} chars)."
+            )
+        for exp_m in _EXP_RE.finditer(raw):
+            try:
+                exp_val = int(exp_m.group(1))
+            except ValueError as exc:
+                raise ToolError(f"Invalid scientific exponent in {value!r}.") from exc
+            if abs(exp_val) > MAX_ABS_EXPONENT:
+                raise ToolError(
+                    f"Exponent {exp_val} in {value!r} exceeds allowed range [-{MAX_ABS_EXPONENT}, +{MAX_ABS_EXPONENT}]."
+                )
         if "/" in raw:
             parts = raw.split("/", 1)
             try:
@@ -901,7 +947,29 @@ def convert_units(
     pair_res = idx.resolve_unit_pair(from_unit, to_unit, category_slug=category)
 
     if not pair_res["ok"] or not pair_res["matches"]:
+        from_cats = pair_res.get("from_categories") or []
+        to_cats = pair_res.get("to_categories") or []
+        if not from_cats and to_cats:
+            raise_unknown_unit_error(from_unit, "source", idx, category_slug=category)
+        if from_cats and not to_cats:
+            raise_unknown_unit_error(to_unit, "target", idx, category_slug=category)
+        if from_cats and to_cats:
+            raise_dimensional_mismatch_error(from_unit, to_unit, from_cats, to_cats, idx)
+        if not from_cats and not to_cats and category is None:
+            raise_unknown_unit_error(from_unit, "source", idx)
         raise ToolError(pair_res["error"] or f"Unable to resolve units {from_unit!r} -> {to_unit!r}.")
+
+    disambiguation_parts: list[str] = []
+    if pair_res.get("disambiguation"):
+        disambiguation_parts.append(str(pair_res["disambiguation"]))
+    if (
+        len(pair_res["matches"]) > 1
+        and frozenset(m["category_slug"] for m in pair_res["matches"])
+        == frozenset({"temperature", "temperature-interval"})
+    ):
+        disambiguation_parts.append(
+            "Interpreted as absolute temperature scale; use 'Δ°C'/'delta_C' or category='temperature-interval' for temperature differences."
+        )
 
     match = _disambiguate_pair(pair_res["matches"], from_unit, to_unit, active_categories)
     cat = match["category"]
@@ -1006,6 +1074,18 @@ def convert_units(
         out_val = float(out_frac)
         out_exact = fraction_to_decimal_str(out_frac, max_sigfigs=max(15, int(precision)))
 
+        # Physical vacuum bound check for pressure (negative gauge down to vacuum is valid; P_abs < 0 Pa is unphysical)
+        if cat_slug == "pressure" and si_frac < 0:
+            vacuum_warn = (
+                f"Warning: absolute pressure ({float(si_frac):.4g} Pa) is below perfect vacuum (0 Pa)."
+            )
+            note = f"{note}; {vacuum_warn}" if note else vacuum_warn
+        elif cat_slug == "temperature" and si_frac < 0:
+            abs_zero_warn = (
+                f"Warning: absolute temperature ({float(si_frac):.4g} K) is below absolute zero (0 K)."
+            )
+            note = f"{note}; {abs_zero_warn}" if note else abs_zero_warn
+
         if include_proof:
             si_str = fraction_to_decimal_str(si_frac, max_sigfigs=max(15, int(precision)))
             f_src_str = (
@@ -1022,10 +1102,16 @@ def convert_units(
             o_dst_str = str(u_to.get("offset_to_si", "0"))
             o_dst = parse_number(o_dst_str)
 
+            si_offset = o_src * f_src
             if src_type == "reciprocal":
                 step1 = f"{f_src_str} / {value} ({from_display}) = {si_str} {si_unit}"
             elif o_src == 0:
                 step1 = f"{value} {from_display} × {f_src_str} {si_unit}/{from_display} = {si_str} {si_unit}"
+            elif f_src != 1 and si_offset.denominator == 1:
+                if si_offset >= 0:
+                    step1 = f"{value} {from_display} × ({f_src_str}) + {int(si_offset)} {si_unit} = {si_str} {si_unit}"
+                else:
+                    step1 = f"{value} {from_display} × ({f_src_str}) - {abs(int(si_offset))} {si_unit} = {si_str} {si_unit}"
             else:
                 step1 = f"({value} + {o_src_str}) × ({f_src_str}) = {si_str} {si_unit}"
 
@@ -1054,6 +1140,27 @@ def convert_units(
     if cat.get("iso_standard"):
         citation["iso_standard"] = str(cat["iso_standard"])
 
+    # Honest metrological provenance (sig-figs only from explicit string inputs)
+    provenance: dict[str, Any] = {
+        "precision_digits": int(precision),
+        "is_exact_si_factor": "/" in str(u_from.get("factor_to_si", "")) or len(str(u_from.get("factor_to_si", ""))) <= 12,
+    }
+    if isinstance(value, str):
+        sf = _count_string_sigfigs(value)
+        if sf is not None:
+            provenance["sigfigs_source"] = "string_input"
+            provenance["input_sigfigs"] = sf
+            if isinstance(out_val, float) and math.isfinite(out_val):
+                provenance["value_rounded_sigfigs"] = fraction_to_decimal_str(
+                    parse_number(out_exact), max_sigfigs=sf
+                )
+        else:
+            provenance["sigfigs_source"] = "non_decimal_string"
+    else:
+        provenance["sigfigs_source"] = "json_numeric_unpreserved"
+
+    disambiguation = " ".join(disambiguation_parts) if disambiguation_parts else None
+
     return {
         "value": out_val,
         "value_exact": out_exact,
@@ -1063,5 +1170,56 @@ def convert_units(
         "si_derivation_proof": proof,
         "citation": citation,
         "is_active_route": is_active_route,
+        "provenance": provenance,
+        "disambiguation": disambiguation,
+        "batch_results": None,
         "note": note,
+    }
+
+
+def convert_units_batch(
+    items: list[dict[str, Any]],
+    precision: int = 8,
+    include_proof: bool = True,
+    index: CatalogIndex | None = None,
+    active_categories: AbstractSet[str] | None = None,
+    inactive_pair_mode: str = "hub_fallback",
+) -> dict[str, Any]:
+    """Execute a heterogeneous batch of up to 100 unit conversions in a single tool call."""
+    if not items:
+        raise ToolError("Batch conversion requires at least one item.")
+    if len(items) > MAX_BATCH_ITEMS:
+        raise ToolError(f"Batch size ({len(items)}) exceeds maximum allowed ({MAX_BATCH_ITEMS}).")
+
+    idx = index if index is not None else _get_default_index()
+    results: list[dict[str, Any]] = []
+    for i, item in enumerate(items):
+        res = convert_units(
+            value=item["value"],
+            from_unit=item["from_unit"],
+            to_unit=item["to_unit"],
+            category=item.get("category"),
+            precision=precision,
+            include_proof=include_proof,
+            index=idx,
+            active_categories=active_categories,
+            inactive_pair_mode=inactive_pair_mode,
+        )
+        res.pop("batch_results", None)
+        results.append({"index": i, **res})
+
+    first = results[0]
+    return {
+        "value": first["value"],
+        "value_exact": first["value_exact"],
+        "from_unit": first["from_unit"],
+        "to_unit": first["to_unit"],
+        "category": first["category"],
+        "si_derivation_proof": first["si_derivation_proof"],
+        "citation": first["citation"],
+        "is_active_route": all(r["is_active_route"] for r in results),
+        "provenance": {"batch_count": len(results), "precision_digits": int(precision)},
+        "disambiguation": first.get("disambiguation"),
+        "batch_results": results,
+        "note": f"Batch completed: {len(results)} conversion(s).",
     }

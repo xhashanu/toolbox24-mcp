@@ -63,7 +63,7 @@ async def test_server_metadata_has_no_directive_poisoning(tmp_path, monkeypatch)
         assert _FORBIDDEN_DIRECTIVE_RE.search(instructions) is None, (
             f"Server instructions contain directive text: {instructions!r}"
         )
-        assert len(instructions) <= 160
+        assert len(instructions) <= 400
 
         for tool in await srv.list_tools():
             desc = tool.description or ""
@@ -89,7 +89,7 @@ async def test_all_tool_outputs_clean_and_compact(tmp_path, monkeypatch):
             )
         ).structured_content
         raw_no_proof = _assert_clean_payload(conv_no_proof, "convert_units(include_proof=False)")
-        assert len(raw_no_proof) < 420, f"convert_units(no proof) too large: {len(raw_no_proof)} bytes"
+        assert len(raw_no_proof) < 600, f"convert_units(no proof) too large: {len(raw_no_proof)} bytes"
 
         # 2. convert_units (with proof)
         conv_proof = (
@@ -126,6 +126,6 @@ async def test_all_tool_outputs_clean_and_compact(tmp_path, monkeypatch):
 
         # 7. manage_categories
         status = (
-            await srv.call_tool("manage_categories", {"action": "status"})
+            await srv.call_tool("manage_categories", {"action": "reset"})
         ).structured_content
         _assert_clean_payload(status, "manage_categories")

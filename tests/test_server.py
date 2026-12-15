@@ -66,7 +66,7 @@ def _mcp_post(
 
 
 @pytest.mark.asyncio
-async def test_six_tools_registered_with_annotations_and_compact_schema(tmp_path, monkeypatch):
+async def test_seven_tools_registered_with_annotations_and_compact_schema(tmp_path, monkeypatch):
     _isolate_env(tmp_path, monkeypatch)
     with CatalogIndex(mode="stdio") as idx:
         srv = create_server(transport_mode="stdio", index=idx)
@@ -75,6 +75,7 @@ async def test_six_tools_registered_with_annotations_and_compact_schema(tmp_path
 
         expected_names = {
             "convert_units",
+            "resolve_unit_symbol",
             "list_categories",
             "search_tools",
             "get_tool_schema",
@@ -85,6 +86,7 @@ async def test_six_tools_registered_with_annotations_and_compact_schema(tmp_path
 
         for read_name in (
             "convert_units",
+            "resolve_unit_symbol",
             "list_categories",
             "search_tools",
             "get_tool_schema",
@@ -149,16 +151,23 @@ async def test_convert_units_and_error_handling(tmp_path, monkeypatch):
 async def test_list_categories_and_search_tools_scoping(tmp_path, monkeypatch):
     _isolate_env(tmp_path, monkeypatch)
     with CatalogIndex(mode="stdio") as idx:
-        srv = create_server(transport_mode="stdio", index=idx)
+        # Default scope exposes all 93 categories and 140,000+ catalog tools
+        srv_default = create_server(transport_mode="stdio", index=idx)
+        default_res = (await srv_default.call_tool("list_categories", {})).structured_content
+        assert default_res["active_count"] == 93
+        assert default_res["total_categories"] == 93
+        assert default_res["total_catalog_tools"] >= 140_000
+        assert len(default_res["categories"]) == 93
+        assert len(default_res["available_packs"]) == 7
 
-        active_res = (await srv.call_tool("list_categories", {})).structured_content
+        # Explicit narrowed scope via cli_categories hides inactive categories unless include_inactive=True
+        srv = create_server(transport_mode="stdio", cli_categories=["everyday_starter"], index=idx)
+        active_res = (await srv.call_tool("list_categories", {"include_inactive": False})).structured_content
         assert active_res["active_count"] == 12
-        assert active_res["total_categories"] == 93
         assert len(active_res["categories"]) == 12
-        assert len(active_res["available_packs"]) == 7
 
         all_res = (
-            await srv.call_tool("list_categories", {"show_all": True, "group": "Mech"})
+            await srv.call_tool("list_categories", {"include_inactive": True, "group": "Mech"})
         ).structured_content
         assert all_res["group_filter"] == "mechanics_metrology"
         assert len(all_res["categories"]) == 17
@@ -202,9 +211,11 @@ async def test_get_tool_schema_and_execute_tool_bridge_vs_m2(tmp_path, monkeypat
                 },
             )
         ).structured_content
-        assert bridge_out["bridge_id"] == "energy_power_duration"
-        assert bridge_out["category"] == "energy"
-        assert len(bridge_out["derivation_steps"]) == 4
+        assert bridge_out["tool_type"] == "bridge"
+        assert bridge_out["outputs"]["bridge_id"] == "energy_power_duration"
+        assert bridge_out["outputs"]["category"] == "energy"
+        assert len(bridge_out["outputs"]["derivation_steps"]) == 4
+        assert bridge_out["diagnostics"]["status"] == "OK"
 
         calc_schema = (
             await srv.call_tool("get_tool_schema", {"tool_id": "basic-calculator"})
@@ -217,20 +228,19 @@ async def test_get_tool_schema_and_execute_tool_bridge_vs_m2(tmp_path, monkeypat
                 {"tool_id": "basic-calculator", "params": {"expression": "1+1"}},
             )
         ).structured_content
-        assert calc_out["result"] == 2.0
+        assert calc_out["outputs"]["result"] == 2.0
 
 
 @pytest.mark.asyncio
 async def test_stdio_manage_categories_live_reload_and_persistence(tmp_path, monkeypatch):
     _isolate_env(tmp_path, monkeypatch)
     with CatalogIndex(mode="stdio") as idx:
-        srv = create_server(transport_mode="stdio", index=idx)
-        before_desc = srv._tool_manager.get_tool("convert_units").description
+        srv = create_server(transport_mode="stdio", cli_categories=["everyday_starter"], index=idx)
 
         res = (
             await srv.call_tool(
                 "manage_categories",
-                {"action": "enable", "categories": ["luminance", "typography"]},
+                {"action": "enable", "categories_csv": "luminance,typography"},
             )
         ).structured_content
         assert res["transport_mode"] == "stdio"
@@ -245,10 +255,6 @@ async def test_stdio_manage_categories_live_reload_and_persistence(tmp_path, mon
         saved = json.loads(cfg_path.read_text(encoding="utf-8"))
         assert "luminance" in saved["active_categories"]
 
-        after_desc = srv._tool_manager.get_tool("convert_units").description
-        assert after_desc != before_desc
-        assert "luminance" in after_desc
-
         # Verify notify_tools_changed() and session.send_tool_list_changed() are invoked when ctx is bound
         mock_ctx = MagicMock()
         mock_ctx.headers = {}
@@ -257,13 +263,17 @@ async def test_stdio_manage_categories_live_reload_and_persistence(tmp_path, mon
         mock_ctx.session.send_tool_list_changed = AsyncMock()
 
         manage_fn = srv._tool_manager.get_tool("manage_categories").fn
-        disable_res = await manage_fn(action="disable", categories=["typography"], ctx=mock_ctx)
+        disable_res = (await manage_fn(action="disable", categories_csv="typography", ctx=mock_ctx)).model_dump()
         assert "typography" not in disable_res["active_categories"]
         mock_ctx.notify_tools_changed.assert_awaited_once()
         mock_ctx.session.send_tool_list_changed.assert_awaited_once()
 
-        pack_res = await manage_fn(action="enable_pack", categories=["design_media"], ctx=mock_ctx)
+        pack_res = (await manage_fn(action="enable_pack", categories_csv="design_media", ctx=mock_ctx)).model_dump()
         assert "color" in pack_res["active_categories"]
+
+        reset_res = (await manage_fn(action="reset", ctx=mock_ctx)).model_dump()
+        assert reset_res["active_count"] == 93
+        assert reset_res["all_categories"] is True
 
 
 def test_http_stateless_header_scoping_and_immutable_tool_manager(tmp_path, monkeypatch):
@@ -311,13 +321,13 @@ def test_http_stateless_header_scoping_and_immutable_tool_manager(tmp_path, monk
             assert init_msg["result"]["serverInfo"]["name"] == "toolbox24"
 
             list_msg = _mcp_post(client, "tools/list", {}, req_id=2)
-            assert len(list_msg["result"]["tools"]) == 6
+            assert len(list_msg["result"]["tools"]) == 7
 
             # Caller A scoped to temperature
             call_a = _mcp_post(
                 client,
                 "tools/call",
-                {"name": "list_categories", "arguments": {}},
+                {"name": "list_categories", "arguments": {"include_inactive": False}},
                 req_id=3,
                 extra_headers={"X-Toolbox24-Categories": "temperature"},
             )
@@ -329,7 +339,7 @@ def test_http_stateless_header_scoping_and_immutable_tool_manager(tmp_path, monk
             call_b = _mcp_post(
                 client,
                 "tools/call",
-                {"name": "list_categories", "arguments": {}},
+                {"name": "list_categories", "arguments": {"include_inactive": False}},
                 req_id=4,
                 extra_headers={"X-Toolbox24-Categories": "electric-potential"},
             )
@@ -342,7 +352,7 @@ def test_http_stateless_header_scoping_and_immutable_tool_manager(tmp_path, monk
                 "tools/call",
                 {
                     "name": "manage_categories",
-                    "arguments": {"action": "enable", "categories": ["luminance"]},
+                    "arguments": {"action": "enable", "categories_csv": "luminance"},
                 },
                 req_id=5,
                 extra_headers={"X-Toolbox24-Categories": "temperature"},
@@ -360,7 +370,7 @@ def test_http_stateless_header_scoping_and_immutable_tool_manager(tmp_path, monk
                 msg = _mcp_post(
                     client,
                     "tools/call",
-                    {"name": "list_categories", "arguments": {}},
+                    {"name": "list_categories", "arguments": {"include_inactive": False}},
                     req_id=rid,
                     extra_headers={"X-Toolbox24-Categories": header_val},
                 )

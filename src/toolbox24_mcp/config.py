@@ -15,7 +15,7 @@ GLOBAL_APP_DIR = "toolbox24-mcp"
 GLOBAL_CONFIG_FILENAME = "config.json"
 PROJECT_CONFIG_FILENAME = ".toolbox24-mcp.json"
 
-MAX_SCOPE_HINT_CHARS = 320
+MAX_SCOPE_HINT_CHARS = 175
 
 GROUP_ORDER: tuple[str, ...] = (
     "mechanics_metrology",
@@ -289,7 +289,7 @@ class ActiveConfig:
     active_categories: frozenset[str]
     all_categories: bool
     inactive_pair_mode: Literal["hub_fallback", "strict"] = "hub_fallback"
-    source: str = "default:everyday_starter"
+    source: str = "default:all_categories"
 
 
 def get_global_config_path() -> Path:
@@ -465,13 +465,29 @@ def resolve_config(
                 source=f"global:{global_path}",
             )
 
-    # 5. Default everyday_starter pack
-    starter = frozenset(PACKS["everyday_starter"])
+    # 5. Default: all 93 categories active (full 140k+ catalog exposed out of the box)
     return ActiveConfig(
-        active_categories=starter,
-        all_categories=bool(known and starter >= known),
+        active_categories=known,
+        all_categories=True,
         inactive_pair_mode=pair_mode,
-        source="default:everyday_starter",
+        source="default:all_categories",
+    )
+
+
+def reset_global_config(
+    all_known_categories: Iterable[str] | None = None,
+    inactive_pair_mode: str = "hub_fallback",
+) -> Path:
+    """Persist full 93-category scope to global config.json."""
+    known = (
+        frozenset(_normalize_slug(c) for c in all_known_categories if str(c).strip())
+        if all_known_categories is not None
+        else ALL_CATEGORY_SLUGS
+    )
+    return save_global_config(
+        sorted(known),
+        inactive_pair_mode=inactive_pair_mode,
+        all_categories=True,
     )
 
 

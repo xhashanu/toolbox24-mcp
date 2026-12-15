@@ -786,7 +786,8 @@ def create_schema(conn: sqlite3.Connection) -> None:
             example_json TEXT NOT NULL,
             requires_extra TEXT,
             requires_network INTEGER NOT NULL DEFAULT 0,
-            search_tier INTEGER NOT NULL DEFAULT 3
+            search_tier INTEGER NOT NULL DEFAULT 3,
+            keywords TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE bridges (
@@ -804,6 +805,7 @@ def create_schema(conn: sqlite3.Connection) -> None:
 
         CREATE VIRTUAL TABLE tools_fts USING fts5(
             tool_id, category_slug, tool_type, name, short_desc, keywords,
+            content='tools',
             detail=column,
             tokenize = 'porter unicode61'
         );
@@ -1225,8 +1227,8 @@ def export_catalog(toolbox24_dir: Path, out_path: Path, php_exe: str) -> None:
                 tool_id, slug, name, category_slug, sub_category, tool_type,
                 short_desc, formula, iso_standard, canonical_url,
                 engine_module, engine_func, input_schema_json, example_json,
-                requires_extra, requires_network, search_tier
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                requires_extra, requires_network, search_tier, keywords
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 b_tool_id,
@@ -1246,14 +1248,8 @@ def export_catalog(toolbox24_dir: Path, out_path: Path, php_exe: str) -> None:
                 None,
                 0,
                 1,
+                keywords,
             ),
-        )
-        conn.execute(
-            """
-            INSERT INTO tools_fts (tool_id, category_slug, tool_type, name, short_desc, keywords)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (b_tool_id, c_slug, "bridge", cfg["title"], short_desc, keywords),
         )
         total_tools += 1
 
@@ -1265,17 +1261,10 @@ def export_catalog(toolbox24_dir: Path, out_path: Path, php_exe: str) -> None:
                 tool_id, slug, name, category_slug, sub_category, tool_type,
                 short_desc, formula, iso_standard, canonical_url,
                 engine_module, engine_func, input_schema_json, example_json,
-                requires_extra, requires_network, search_tier
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                requires_extra, requires_network, search_tier, keywords
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            row[:17],
-        )
-        conn.execute(
-            """
-            INSERT INTO tools_fts (tool_id, category_slug, tool_type, name, short_desc, keywords)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (row[0], row[3], "calculator", row[2], row[6], row[17]),
+            row,
         )
         total_tools += 1
 
@@ -1287,17 +1276,10 @@ def export_catalog(toolbox24_dir: Path, out_path: Path, php_exe: str) -> None:
                 tool_id, slug, name, category_slug, sub_category, tool_type,
                 short_desc, formula, iso_standard, canonical_url,
                 engine_module, engine_func, input_schema_json, example_json,
-                requires_extra, requires_network, search_tier
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                requires_extra, requires_network, search_tier, keywords
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            row,
-        )
-        conn.execute(
-            """
-            INSERT INTO tools_fts (tool_id, category_slug, tool_type, name, short_desc, keywords)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (row[0], row[3], "utility", row[2], row[6], row[1].replace("-", " ")),
+            (*row, row[1].replace("-", " ")),
         )
         total_tools += 1
 
@@ -1316,10 +1298,10 @@ def export_catalog(toolbox24_dir: Path, out_path: Path, php_exe: str) -> None:
     }
     conn.executemany("INSERT INTO meta (key, value) VALUES (?, ?)", list(meta_entries.items()))
 
-    # Additional lookup indexes for sub-ms queries
-    conn.execute("CREATE INDEX idx_tools_cat_type ON tools(category_slug, tool_type)")
-    conn.execute("INSERT INTO units_fts(units_fts) VALUES('rebuild')")
-    conn.execute("INSERT INTO categories_fts(categories_fts) VALUES('rebuild')")
+    # Apply shared v0.4.0 post-processing (gauge units, aliases, dataset tools, expression indexes, SHA-256)
+    from catalog_postprocess import apply_catalog_postprocess
+
+    post_meta = apply_catalog_postprocess(conn)
 
     # Build-Time Integrity Gates
     # Gate 2: newton_meter excluded from energy
@@ -1390,9 +1372,7 @@ def export_catalog(toolbox24_dir: Path, out_path: Path, php_exe: str) -> None:
         ).fetchone()
         assert row and row[0] == exp_si and row[1], f"Fallback metadata check failed for {fb_slug}: {row}"
 
-    # Gate 6: Optimize FTS5 + VACUUM + Size Gate (< 1.5 MB)
-    for fts_tbl in ("units_fts", "tools_fts", "categories_fts"):
-        conn.execute(f"INSERT INTO {fts_tbl}({fts_tbl}) VALUES ('optimize')")
+    # Gate 6: VACUUM + Size Gate (< 1.5 MB)
     conn.commit()
     conn.execute("VACUUM")
     conn.close()
@@ -1402,12 +1382,40 @@ def export_catalog(toolbox24_dir: Path, out_path: Path, php_exe: str) -> None:
         f"catalog.sqlite ({size_bytes} bytes) exceeds 1.5 MB ({MAX_CATALOG_BYTES} bytes)"
     )
 
-    tmp_path.replace(out_path)
+    try:
+        tmp_path.replace(out_path)
+    except PermissionError:
+        shutil.copyfile(tmp_path, out_path)
+        tmp_path.unlink(missing_ok=True)
     print(
-        f"Exported {len(php_categories)} categories, {total_units} units, "
+        f"Exported {len(php_categories)} categories, {post_meta['total_units']} units, "
         f"{total_active_pairs} active pairs (MySQL raw: {mysql_enabled_pairs}, "
         f"inactive_pairs: {total_inactive_pairs}), {len(bridges)} bridges, "
-        f"{total_tools} tools to {out_path} ({size_bytes:,} bytes, mysql_synced={mysql_synced})."
+        f"{post_meta['total_tools']} tools to {out_path} ({size_bytes:,} bytes, "
+        f"sha256={post_meta['catalog_sha256'][:12]}..., mysql_synced={mysql_synced})."
+    )
+
+
+def patch_existing_sqlite(db_path: Path) -> None:
+    """Apply shared v0.4.0 post-processing directly to an existing catalog.sqlite."""
+    from catalog_postprocess import apply_catalog_postprocess
+
+    if not db_path.is_file():
+        raise FileNotFoundError(f"Catalog database not found: {db_path}")
+    conn = sqlite3.connect(str(db_path))
+    try:
+        meta = apply_catalog_postprocess(conn)
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+    size_bytes = db_path.stat().st_size
+    assert size_bytes < MAX_CATALOG_BYTES, (
+        f"catalog.sqlite ({size_bytes} bytes) exceeds 1.5 MB ({MAX_CATALOG_BYTES} bytes)"
+    )
+    print(
+        f"Patched {db_path}: schema={meta['schema_version']}, "
+        f"units={meta['total_units']}, tools={meta['total_tools']}, "
+        f"sha256={meta['catalog_sha256']} ({size_bytes:,} bytes)."
     )
 
 
@@ -1426,7 +1434,16 @@ def main() -> int:
         help="Output SQLite file path",
     )
     parser.add_argument("--php", type=str, default=None, help="Path to php CLI executable")
+    parser.add_argument(
+        "--patch-sqlite",
+        action="store_true",
+        help="Patch an existing catalog.sqlite in-place with v0.4.0 aliases, indexes, dataset tools & SHA-256",
+    )
     args = parser.parse_args()
+
+    if args.patch_sqlite:
+        patch_existing_sqlite(args.out.resolve())
+        return 0
 
     php_exe = find_php_executable(args.php)
     export_catalog(args.toolbox24_dir.resolve(), args.out.resolve(), php_exe)

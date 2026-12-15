@@ -10,11 +10,17 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal
 
+from toolbox24_mcp.index.normalizer import (
+    build_gauge_disambiguation_notice,
+    normalize_unit_token,
+)
+
 if TYPE_CHECKING:
     from typing_extensions import Self
 
 _PAIR_QUERY_RE = re.compile(r"^\s*(.+?)\s+(?:to|->|into|in)\s+(.+?)\s*$", re.IGNORECASE)
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_FTS_STOPWORDS: frozenset[str] = frozenset({"to", "in", "into", "from", "of", "the", "a", "an"})
 
 
 def _build_fts_queries(raw_query: str) -> tuple[str, str]:
@@ -23,8 +29,11 @@ def _build_fts_queries(raw_query: str) -> tuple[str, str]:
     if not tokens:
         return "", ""
 
+    filtered = [t for t in tokens if t.lower() not in _FTS_STOPWORDS]
+    effective = filtered if filtered else tokens
+
     parts: list[str] = []
-    for tok in tokens:
+    for tok in effective:
         escaped = tok.replace('"', '""')
         if len(escaped) >= 2:
             parts.append(f'"{escaped}"*')
@@ -99,7 +108,7 @@ class CatalogIndex:
                 src.close()
             self._conn: sqlite3.Connection | None = mem
         else:
-            self._conn = sqlite3.connect(uri, uri=True)
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
 
         self._conn.row_factory = sqlite3.Row
 
@@ -140,6 +149,301 @@ class CatalogIndex:
         """Return all key-value metadata rows from ``meta``."""
         rows = self._fetchall("SELECT key, value FROM meta")
         return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def get_catalog_integrity(self) -> dict[str, str]:
+        """Return schema version, canonical catalog_sha256, and catalog counts."""
+        meta = self.get_meta()
+        total_pairs = meta.get("total_active_pairs", "0")
+        total_tools = meta.get("total_tools", "0")
+        total_catalog = meta.get("total_catalog_tools") or str(int(total_pairs) + int(total_tools))
+        return {
+            "schema_version": meta.get("schema_version", "unknown"),
+            "catalog_sha256": meta.get("catalog_sha256", ""),
+            "total_categories": meta.get("total_categories", "0"),
+            "total_units": meta.get("total_units", "0"),
+            "total_active_pairs": total_pairs,
+            "total_bridges": meta.get("total_bridges", "0"),
+            "total_tools": total_tools,
+            "total_catalog_tools": total_catalog,
+        }
+
+    def get_total_catalog_tools(self) -> int:
+        """Return total addressable catalog tools (combinatorial converter routes + bridges + calculators + utilities)."""
+        meta = self.get_meta()
+        if "total_catalog_tools" in meta:
+            return int(meta["total_catalog_tools"])
+        return int(meta.get("total_active_pairs", "0")) + int(meta.get("total_tools", "0"))
+
+    def resolve_combinatorial_pair_slug(self, slug_or_id: str) -> dict[str, Any] | None:
+        """Resolve a virtual '<from-slug>-to-<to-slug>' combinatorial converter slug against units."""
+        clean = slug_or_id.strip().lower()
+        if "-to-" not in clean or ":" in clean:
+            return None
+        # Try splitting on each '-to-' occurrence (handles rare unit slugs containing '-to-')
+        start = 0
+        while True:
+            pos = clean.find("-to-", start)
+            if pos == -1:
+                return None
+            from_part = clean[:pos].strip()
+            to_part = clean[pos + 4 :].strip()
+            start = pos + 4
+            if not from_part or not to_part:
+                continue
+            pair_res = self.resolve_unit_pair(from_part, to_part)
+            if pair_res["ok"] and pair_res["matches"]:
+                m = pair_res["matches"][0]
+                c_slug = m["category_slug"]
+                u_from = m["from_unit"]
+                u_to = m["to_unit"]
+                if u_from["unit_key"] == u_to["unit_key"]:
+                    continue
+                pair_active = self.is_pair_active(c_slug, u_from["unit_key"], u_to["unit_key"])
+                canonical_slug = f"{u_from['slug']}-to-{u_to['slug']}"
+                url = (
+                    f"https://www.toolbox24.org/{canonical_slug}"
+                    if pair_active
+                    else f"https://www.toolbox24.org/{c_slug}"
+                )
+                return {
+                    "tool_id": canonical_slug,
+                    "slug": canonical_slug,
+                    "category_slug": c_slug,
+                    "category_name": m["category"]["name"],
+                    "from_unit": u_from,
+                    "to_unit": u_to,
+                    "is_active_route": pair_active,
+                    "canonical_url": url,
+                    "execute_via": "convert_units",
+                }
+
+    def enumerate_virtual_pairs(
+        self,
+        category_slugs: list[str],
+        offset: int = 0,
+        limit: int = 10,
+        active_set: frozenset[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Paginate virtual '<from-slug>-to-<to-slug>' converter routes across converter categories in O(U)."""
+        if not category_slugs:
+            return [], 0
+        placeholders = ",".join("?" for _ in category_slugs)
+        cat_rows = self._fetchall(
+            f"""
+            SELECT slug, name, unit_count, active_pair_count, all_pairs_active
+            FROM categories
+            WHERE kind = 'converter' AND slug IN ({placeholders}) AND active_pair_count > 0
+            ORDER BY slug
+            """,
+            tuple(category_slugs),
+        )
+        total_pairs = sum(int(r["active_pair_count"]) for r in cat_rows)
+        if offset >= total_pairs or limit <= 0:
+            return [], total_pairs
+
+        out: list[dict[str, Any]] = []
+        cursor = 0
+        remaining = limit
+        for cat in cat_rows:
+            cat_pairs = int(cat["active_pair_count"])
+            if cursor + cat_pairs <= offset:
+                cursor += cat_pairs
+                continue
+            local_skip = max(0, offset - cursor)
+            c_slug = str(cat["slug"])
+            c_name = str(cat["name"])
+            is_active_cat = active_set is None or c_slug in active_set
+            units = self.get_units_for_category(c_slug)
+            n = len(units)
+            if n < 2:
+                cursor += cat_pairs
+                continue
+
+            inactive_set: set[tuple[str, str]] = set()
+            if int(cat["all_pairs_active"]) == 0:
+                in_rows = self._fetchall(
+                    "SELECT from_key, to_key FROM inactive_pairs WHERE category_slug = ?",
+                    (c_slug,),
+                )
+                inactive_set = {(str(r["from_key"]), str(r["to_key"])) for r in in_rows}
+
+            if not inactive_set:
+                # Direct O(1) index arithmetic when all pairs are active
+                idx_pos = local_skip
+                max_pos = n * (n - 1)
+                while remaining > 0 and idx_pos < max_pos:
+                    i = idx_pos // (n - 1)
+                    rem = idx_pos % (n - 1)
+                    j = rem if rem < i else rem + 1
+                    u_from = units[i]
+                    u_to = units[j]
+                    pair_slug = f"{u_from['slug']}-to-{u_to['slug']}"
+                    out.append(
+                        {
+                            "tool_id": pair_slug,
+                            "execute_via": "convert_units",
+                            "result_type": "pair",
+                            "tool_type": "converter",
+                            "name": f"{u_from['name']} to {u_to['name']}",
+                            "category_slug": c_slug,
+                            "from_unit": u_from["symbol"] or u_from["unit_key"],
+                            "to_unit": u_to["symbol"] or u_to["unit_key"],
+                            "short_desc": f"Convert {u_from['name']} ({u_from['symbol']}) to {u_to['name']} ({u_to['symbol']}) in {c_name}",
+                            "canonical_url": f"https://www.toolbox24.org/{pair_slug}",
+                            "is_active": is_active_cat,
+                            "is_active_route": True,
+                        }
+                    )
+                    idx_pos += 1
+                    remaining -= 1
+            else:
+                skipped = 0
+                for i, u_from in enumerate(units):
+                    if remaining <= 0:
+                        break
+                    fk = u_from["unit_key"]
+                    for j, u_to in enumerate(units):
+                        if i == j or (fk, u_to["unit_key"]) in inactive_set:
+                            continue
+                        if skipped < local_skip:
+                            skipped += 1
+                            continue
+                        pair_slug = f"{u_from['slug']}-to-{u_to['slug']}"
+                        out.append(
+                            {
+                                "tool_id": pair_slug,
+                                "execute_via": "convert_units",
+                                "result_type": "pair",
+                                "tool_type": "converter",
+                                "name": f"{u_from['name']} to {u_to['name']}",
+                                "category_slug": c_slug,
+                                "from_unit": u_from["symbol"] or u_from["unit_key"],
+                                "to_unit": u_to["symbol"] or u_to["unit_key"],
+                                "short_desc": f"Convert {u_from['name']} ({u_from['symbol']}) to {u_to['name']} ({u_to['symbol']}) in {c_name}",
+                                "canonical_url": f"https://www.toolbox24.org/{pair_slug}",
+                                "is_active": is_active_cat,
+                                "is_active_route": True,
+                            }
+                        )
+                        remaining -= 1
+                        if remaining <= 0:
+                            break
+            cursor += cat_pairs
+            if remaining <= 0:
+                break
+
+        return out, total_pairs
+
+    def get_all_bridges(self) -> list[dict[str, Any]]:
+        """Return all engineering bridge summaries ordered by bridge_id."""
+        rows = self._fetchall(
+            "SELECT bridge_id, category_slug, config_json FROM bridges ORDER BY bridge_id"
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            cfg = json.loads(r["config_json"])
+            out.append(
+                {
+                    "bridge_id": str(r["bridge_id"]),
+                    "tool_id": f"bridge:{r['bridge_id']}",
+                    "category_slug": str(r["category_slug"]),
+                    "title": str(cfg.get("title") or r["bridge_id"]),
+                    "governing_law_forward": str(cfg.get("governing_law_forward") or ""),
+                    "governing_law_reverse": str(cfg.get("governing_law_reverse") or ""),
+                    "allow_reverse": bool(cfg.get("allow_reverse", False)),
+                    "input_base_unit": str(cfg.get("input_base_unit") or ""),
+                    "output_base_unit": str(cfg.get("output_base_unit") or ""),
+                }
+            )
+        return out
+
+    def find_bridges_between(
+        self,
+        from_categories: list[str],
+        to_categories: list[str],
+    ) -> list[dict[str, str]]:
+        """Find engineering bridges whose category or output links two physical quantities."""
+        if not from_categories or not to_categories:
+            return []
+        from_set = set(from_categories)
+        to_set = set(to_categories)
+        # Collect target category SI/base symbols to match bridge output_base_unit
+        target_symbols: set[str] = set()
+        for slug in to_set:
+            cat = self.get_category(slug)
+            if cat and cat.get("coherent_si_unit"):
+                target_symbols.add(str(cat["coherent_si_unit"]).strip())
+        source_symbols: set[str] = set()
+        for slug in from_set:
+            cat = self.get_category(slug)
+            if cat and cat.get("coherent_si_unit"):
+                source_symbols.add(str(cat["coherent_si_unit"]).strip())
+
+        candidates: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for b in self.get_all_bridges():
+            bid = b["bridge_id"]
+            if bid in seen:
+                continue
+            b_cat = b["category_slug"]
+            out_unit = b["output_base_unit"].strip()
+            in_unit = b["input_base_unit"].strip()
+            if b_cat in from_set and out_unit and out_unit in target_symbols:
+                seen.add(bid)
+                candidates.append(
+                    {
+                        "tool_id": f"bridge:{bid}",
+                        "direction": "forward",
+                        "title": b["title"],
+                        "governing_law": b["governing_law_forward"],
+                    }
+                )
+            elif b_cat in to_set and b["allow_reverse"] and out_unit and out_unit in source_symbols:
+                seen.add(bid)
+                candidates.append(
+                    {
+                        "tool_id": f"bridge:{bid}",
+                        "direction": "reverse",
+                        "title": b["title"],
+                        "governing_law": b["governing_law_reverse"] or b["governing_law_forward"],
+                    }
+                )
+            elif b_cat in from_set and in_unit and out_unit and any(
+                tok in bid for tok in (s.replace("-", "_") for s in to_set)
+            ):
+                seen.add(bid)
+                candidates.append(
+                    {
+                        "tool_id": f"bridge:{bid}",
+                        "direction": "forward",
+                        "title": b["title"],
+                        "governing_law": b["governing_law_forward"],
+                    }
+                )
+        return candidates[:5]
+
+    def reverse_lookup_unit(self, token: str) -> dict[str, Any]:
+        """Reverse-lookup a unit token across all 93 categories with disambiguation details."""
+        norm = normalize_unit_token(token)
+        matches = self.resolve_unit_token(token)
+        return {
+            "query": token,
+            "normalized": norm.canonical,
+            "disambiguation": norm.disambiguation,
+            "total": len(matches),
+            "matches": [
+                {
+                    "category_slug": m["category_slug"],
+                    "unit_key": m["unit_key"],
+                    "name": m["name"],
+                    "symbol": m["symbol"],
+                    "conversion_type": m["conversion_type"],
+                    "factor_to_si": m["factor_to_si"],
+                    "offset_to_si": m["offset_to_si"],
+                }
+                for m in matches
+            ],
+        }
 
     def get_all_categories(self) -> list[dict[str, Any]]:
         """Return all categories ordered by discipline group and slug."""
@@ -191,8 +495,9 @@ class CatalogIndex:
     ) -> list[dict[str, Any]]:
         """Resolve a unit token (symbol, key, slug, name, or alias) to matching units.
 
-        Case-sensitive symbol/alias matches are checked before case-insensitive matches
-        to preserve SI prefix distinctions (e.g. ``mJ`` vs ``MJ``).
+        Applies deterministic pre-FTS normalization (Unicode, anchored ASCII micro prefix,
+        superscripts, delta temperature, gauge pressure, and bare SI symbol guards) and
+        checks case-sensitive exact matches before case-insensitive fallbacks.
         """
         raw = token.strip()
         if not raw:
@@ -205,6 +510,16 @@ class CatalogIndex:
                 return []
             cat_filter = cat["slug"]
 
+        norm = normalize_unit_token(raw, category_slug=cat_filter)
+        effective_cat = cat_filter if cat_filter is not None else norm.forced_category
+
+        # 0. Direct forced (category, unit_key) resolution from deterministic normalizer
+        if effective_cat is not None and norm.forced_unit_key is not None:
+            direct = self.get_unit(effective_cat, norm.forced_unit_key)
+            if direct is not None:
+                return [direct]
+
+        lookup_tokens = list(dict.fromkeys([norm.canonical, raw]))
         seen: set[tuple[str, str]] = set()
         results: list[dict[str, Any]] = []
 
@@ -215,57 +530,63 @@ class CatalogIndex:
                     seen.add(pair)
                     results.append(_row_to_unit(r))
 
-        # 1. Exact case-sensitive matches (preserves SI prefixes like mJ vs MJ)
-        if cat_filter is not None:
-            _collect(
-                self._fetchall(
-                    """
-                    SELECT u.*
-                    FROM unit_aliases a
-                    JOIN units u ON u.category_slug = a.category_slug AND u.unit_key = a.unit_key
-                    WHERE a.is_case_sensitive = 1 AND a.alias = ? AND a.category_slug = ?
-                    ORDER BY u.rowid
-                    """,
-                    (raw, cat_filter),
+        # 1. Exact case-sensitive matches (preserves SI prefixes like mJ vs MJ, µF vs UF)
+        for tok in lookup_tokens:
+            if effective_cat is not None:
+                _collect(
+                    self._fetchall(
+                        """
+                        SELECT u.*
+                        FROM unit_aliases a
+                        JOIN units u ON u.category_slug = a.category_slug AND u.unit_key = a.unit_key
+                        WHERE a.is_case_sensitive = 1 AND a.alias = ? AND a.category_slug = ?
+                        ORDER BY u.rowid
+                        """,
+                        (tok, effective_cat),
+                    )
                 )
-            )
-            _collect(
-                self._fetchall(
-                    "SELECT * FROM units WHERE category_slug = ? AND symbol = ? ORDER BY rowid",
-                    (cat_filter, raw),
+                _collect(
+                    self._fetchall(
+                        "SELECT * FROM units WHERE category_slug = ? AND symbol = ? ORDER BY rowid",
+                        (effective_cat, tok),
+                    )
                 )
-            )
-        else:
-            _collect(
-                self._fetchall(
-                    """
-                    SELECT u.*
-                    FROM unit_aliases a
-                    JOIN units u ON u.category_slug = a.category_slug AND u.unit_key = a.unit_key
-                    WHERE a.is_case_sensitive = 1 AND a.alias = ?
-                    ORDER BY u.category_slug, u.rowid
-                    """,
-                    (raw,),
+            else:
+                _collect(
+                    self._fetchall(
+                        """
+                        SELECT u.*
+                        FROM unit_aliases a
+                        JOIN units u ON u.category_slug = a.category_slug AND u.unit_key = a.unit_key
+                        WHERE a.is_case_sensitive = 1 AND a.alias = ?
+                        ORDER BY u.category_slug, u.rowid
+                        """,
+                        (tok,),
+                    )
                 )
-            )
-            _collect(
-                self._fetchall(
-                    "SELECT * FROM units WHERE symbol = ? ORDER BY category_slug, rowid",
-                    (raw,),
+                _collect(
+                    self._fetchall(
+                        "SELECT * FROM units WHERE symbol = ? ORDER BY category_slug, rowid",
+                        (tok,),
+                    )
                 )
-            )
 
         if results:
             return results
 
+        # Do not fold SI-case-sensitive prefixed tokens (e.g., mJ vs MJ, uF vs UF) into unrelated case-insensitive symbols
+        if norm.is_si_case_sensitive:
+            return []
+
         # 2. Case-insensitive matches across keys, slugs, aliases, names, and symbols
-        low = raw.lower()
-        low_under = low.replace("-", "_").replace(" ", "_")
-        low_hyphen = low.replace("_", "-").replace(" ", "-")
-        variants = tuple(dict.fromkeys([low, low_under, low_hyphen]))
+        variant_list: list[str] = []
+        for tok in lookup_tokens:
+            low = tok.lower()
+            variant_list.extend([low, low.replace("-", "_").replace(" ", "_"), low.replace("_", "-").replace(" ", "-")])
+        variants = tuple(dict.fromkeys(variant_list))
         placeholders = ",".join("?" for _ in variants)
 
-        if cat_filter is not None:
+        if effective_cat is not None:
             _collect(
                 self._fetchall(
                     f"""
@@ -274,7 +595,7 @@ class CatalogIndex:
                       AND (LOWER(unit_key) IN ({placeholders}) OR LOWER(slug) IN ({placeholders}))
                     ORDER BY rowid
                     """,
-                    (cat_filter, *variants, *variants),
+                    (effective_cat, *variants, *variants),
                 )
             )
             _collect(
@@ -286,7 +607,7 @@ class CatalogIndex:
                     WHERE a.is_case_sensitive = 0 AND a.category_slug = ? AND a.alias IN ({placeholders})
                     ORDER BY u.rowid
                     """,
-                    (cat_filter, *variants),
+                    (effective_cat, *variants),
                 )
             )
             _collect(
@@ -297,7 +618,7 @@ class CatalogIndex:
                       AND (LOWER(name) IN ({placeholders}) OR LOWER(symbol) IN ({placeholders}))
                     ORDER BY rowid
                     """,
-                    (cat_filter, *variants, *variants),
+                    (effective_cat, *variants, *variants),
                 )
             )
         else:
@@ -343,15 +664,32 @@ class CatalogIndex:
         category_slug: str | None = None,
     ) -> dict[str, Any]:
         """Resolve a pair of unit tokens into candidate category matches."""
-        if category_slug is not None:
-            cat = self.get_category(category_slug)
+        from_norm = normalize_unit_token(from_token, category_slug=category_slug)
+        to_norm = normalize_unit_token(to_token, category_slug=category_slug)
+
+        # If either side explicitly specifies a delta temperature scale and no category was given,
+        # bind both sides to temperature-interval so Δ°C -> °F resolves cleanly in interval mode.
+        effective_category = category_slug
+        if effective_category is None and (
+            from_norm.is_delta_temperature or to_norm.is_delta_temperature
+        ):
+            effective_category = "temperature-interval"
+
+        notices: list[str] = []
+        for n in (from_norm, to_norm):
+            if n.disambiguation and n.disambiguation not in notices:
+                notices.append(n.disambiguation)
+
+        if effective_category is not None:
+            cat = self.get_category(effective_category)
             if cat is None:
                 return {
                     "ok": False,
                     "matches": [],
                     "from_categories": [],
                     "to_categories": [],
-                    "error": f"Unknown category {category_slug!r}.",
+                    "disambiguation": None,
+                    "error": f"Unknown category {effective_category!r}.",
                 }
             cat_slug = cat["slug"]
             from_matches = self.resolve_unit_token(from_token, category_slug=cat_slug)
@@ -362,6 +700,7 @@ class CatalogIndex:
                     "matches": [],
                     "from_categories": [],
                     "to_categories": [cat_slug] if to_matches else [],
+                    "disambiguation": None,
                     "error": f"Unit {from_token!r} is not in category {cat_slug!r}.",
                 }
             if not to_matches:
@@ -370,8 +709,14 @@ class CatalogIndex:
                     "matches": [],
                     "from_categories": [cat_slug],
                     "to_categories": [],
+                    "disambiguation": None,
                     "error": f"Unit {to_token!r} is not in category {cat_slug!r}.",
                 }
+            gauge_note = build_gauge_disambiguation_notice(
+                from_matches[0]["unit_key"], to_matches[0]["unit_key"], from_token, to_token
+            )
+            if gauge_note and gauge_note not in notices:
+                notices.append(gauge_note)
             return {
                 "ok": True,
                 "matches": [
@@ -384,6 +729,7 @@ class CatalogIndex:
                 ],
                 "from_categories": [cat_slug],
                 "to_categories": [cat_slug],
+                "disambiguation": " ".join(notices) if notices else None,
                 "error": None,
             }
 
@@ -407,6 +753,7 @@ class CatalogIndex:
                 "matches": [],
                 "from_categories": [],
                 "to_categories": to_cats,
+                "disambiguation": None,
                 "error": f"Unknown source unit {from_token!r}.",
             }
         if not to_by_cat:
@@ -415,6 +762,7 @@ class CatalogIndex:
                 "matches": [],
                 "from_categories": from_cats,
                 "to_categories": [],
+                "disambiguation": None,
                 "error": f"Unknown target unit {to_token!r}.",
             }
 
@@ -425,6 +773,7 @@ class CatalogIndex:
                 "matches": [],
                 "from_categories": from_cats,
                 "to_categories": to_cats,
+                "disambiguation": None,
                 "error": (
                     f"Dimensional mismatch: {from_token!r} belongs to {from_cats}, "
                     f"while {to_token!r} belongs to {to_cats}."
@@ -436,6 +785,11 @@ class CatalogIndex:
             cat = self.get_category(slug)
             if cat is None:
                 continue
+            gauge_note = build_gauge_disambiguation_notice(
+                from_by_cat[slug]["unit_key"], to_by_cat[slug]["unit_key"], from_token, to_token
+            )
+            if gauge_note and gauge_note not in notices:
+                notices.append(gauge_note)
             matches.append(
                 {
                     "category_slug": slug,
@@ -450,6 +804,7 @@ class CatalogIndex:
             "matches": matches,
             "from_categories": from_cats,
             "to_categories": to_cats,
+            "disambiguation": " ".join(notices) if notices else None,
             "error": None if matches else "No valid matching categories found.",
         }
 
@@ -487,45 +842,195 @@ class CatalogIndex:
 
     def search_tools(
         self,
-        query: str,
+        query: str = "",
         active_categories: set[str] | frozenset[str] | None = None,
         category: str | None = None,
+        pack: str | None = None,
+        sub_category: str | None = None,
         tool_type: str | None = None,
-        limit: int = 8,
+        limit: int = 10,
+        offset: int = 0,
         include_inactive: bool = False,
     ) -> dict[str, Any]:
-        """Search tools, engineering bridges, categories, and unit conversions via FTS5."""
-        limit_clamped = max(1, min(int(limit), 50))
+        """Search or browse tools, bridges, calculators, utilities, and 139k+ unit routes with pagination."""
+        from toolbox24_mcp.config import PACKS
+
+        limit_clamped = max(1, min(int(limit), 25))
+        offset_clamped = max(0, int(offset))
         active_set = frozenset(active_categories) if active_categories is not None else None
+        total_catalog_tools = self.get_total_catalog_tools()
+
+        pack_slug: str | None = None
+        pack_cats: frozenset[str] | None = None
+        if pack is not None and pack.strip():
+            pack_key = pack.strip().lower().removeprefix("pack:").replace("-", "_")
+            if pack_key not in PACKS:
+                return {
+                    "query": query,
+                    "total": 0,
+                    "offset": offset_clamped,
+                    "limit": limit_clamped,
+                    "has_more": False,
+                    "next_offset": None,
+                    "total_catalog_tools": total_catalog_tools,
+                    "pack_filter": pack,
+                    "results": [],
+                    "inactive_matches": 0,
+                }
+            pack_slug = pack_key
+            pack_cats = frozenset(PACKS[pack_key])
 
         cat_filter: str | None = None
-        if category is not None:
+        if category is not None and category.strip():
             cat = self.get_category(category)
             if cat is None:
                 return {
                     "query": query,
                     "total": 0,
+                    "offset": offset_clamped,
+                    "limit": limit_clamped,
+                    "has_more": False,
+                    "next_offset": None,
+                    "total_catalog_tools": total_catalog_tools,
+                    "pack_filter": pack_slug,
                     "results": [],
                     "inactive_matches": 0,
                 }
             cat_filter = cat["slug"]
 
+        sub_filter = sub_category.strip().lower().replace("-", "_") if sub_category and sub_category.strip() else None
+
+        def _is_cat_in_pack(c_slug: str) -> bool:
+            return pack_cats is None or c_slug in pack_cats
+
+        def _is_cat_visible(c_slug: str) -> bool:
+            return include_inactive or active_set is None or c_slug in active_set
+
+        clean_query = query.strip()
+
+        # 0. Browse mode (empty query): deterministic paginated listing across tools + virtual 139k+ converter routes
+        if not clean_query:
+            all_cats = self.get_all_categories()
+            candidate_cats: list[str] = []
+            inactive_matches = 0
+            for c in all_cats:
+                c_slug = str(c["slug"])
+                if cat_filter is not None and c_slug != cat_filter:
+                    continue
+                if not _is_cat_in_pack(c_slug):
+                    continue
+                if not _is_cat_visible(c_slug):
+                    inactive_matches += int(c["tool_count"]) + int(c["active_pair_count"])
+                    continue
+                candidate_cats.append(c_slug)
+
+            if not candidate_cats:
+                return {
+                    "query": "",
+                    "total": 0,
+                    "offset": offset_clamped,
+                    "limit": limit_clamped,
+                    "has_more": False,
+                    "next_offset": None,
+                    "total_catalog_tools": total_catalog_tools,
+                    "pack_filter": pack_slug,
+                    "results": [],
+                    "inactive_matches": inactive_matches,
+                }
+
+            db_tools_total = 0
+            db_page: list[dict[str, Any]] = []
+            if tool_type != "converter":
+                placeholders = ",".join("?" for _ in candidate_cats)
+                where = [f"category_slug IN ({placeholders})"]
+                params: list[Any] = list(candidate_cats)
+                if tool_type is not None:
+                    where.append("tool_type = ?")
+                    params.append(tool_type)
+                if sub_filter is not None:
+                    where.append("LOWER(REPLACE(COALESCE(sub_category, ''), '-', '_')) = ?")
+                    params.append(sub_filter)
+                where_sql = " AND ".join(where)
+                db_tools_total = int(
+                    self._fetchone(f"SELECT COUNT(*) FROM tools WHERE {where_sql}", tuple(params))[0]
+                )
+                if offset_clamped < db_tools_total:
+                    rows = self._fetchall(
+                        f"""
+                        SELECT tool_id, slug, name, category_slug, sub_category,
+                               tool_type, short_desc, formula, iso_standard,
+                               canonical_url
+                        FROM tools
+                        WHERE {where_sql}
+                        ORDER BY search_tier ASC, tool_type ASC, tool_id ASC
+                        LIMIT ? OFFSET ?
+                        """,
+                        (*params, limit_clamped, offset_clamped),
+                    )
+                    for r in rows:
+                        c_slug = str(r["category_slug"])
+                        db_page.append(
+                            {
+                                "tool_id": str(r["tool_id"]),
+                                "execute_via": "execute_tool",
+                                "result_type": str(r["tool_type"]),
+                                "tool_type": str(r["tool_type"]),
+                                "name": str(r["name"]),
+                                "category_slug": c_slug,
+                                "sub_category": r["sub_category"],
+                                "short_desc": str(r["short_desc"]),
+                                "formula": r["formula"],
+                                "iso_standard": r["iso_standard"],
+                                "canonical_url": str(r["canonical_url"]),
+                                "is_active": active_set is None or c_slug in active_set,
+                            }
+                        )
+
+            virtual_page: list[dict[str, Any]] = []
+            virtual_total = 0
+            if tool_type in (None, "converter") and sub_filter is None:
+                rem = limit_clamped - len(db_page)
+                v_offset = max(0, offset_clamped - db_tools_total)
+                virtual_page, virtual_total = self.enumerate_virtual_pairs(
+                    candidate_cats,
+                    offset=v_offset,
+                    limit=rem,
+                    active_set=active_set,
+                )
+
+            combined = db_page + virtual_page
+            grand_total = db_tools_total + virtual_total
+            has_more = (offset_clamped + len(combined)) < grand_total
+            return {
+                "query": "",
+                "total": grand_total,
+                "offset": offset_clamped,
+                "limit": limit_clamped,
+                "has_more": has_more,
+                "next_offset": (offset_clamped + len(combined)) if has_more else None,
+                "total_catalog_tools": total_catalog_tools,
+                "pack_filter": pack_slug,
+                "results": combined,
+                "inactive_matches": inactive_matches,
+            }
+
         results: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         inactive_matches = 0
 
-        def _is_cat_visible(cat_slug: str) -> bool:
-            return include_inactive or active_set is None or cat_slug in active_set
-
-        # 1. Direct "<from> to <to>" unit pair detection
-        if tool_type in (None, "converter"):
-            pair_m = _PAIR_QUERY_RE.match(query)
+        # 1. Direct "<from> to <to>" or "<from-slug>-to-<to-slug>" unit pair detection
+        resolved_exact_pair = False
+        if tool_type in (None, "converter") and sub_filter is None:
+            pair_m = _PAIR_QUERY_RE.match(clean_query)
             if pair_m:
                 from_tok, to_tok = pair_m.group(1), pair_m.group(2)
                 pair_res = self.resolve_unit_pair(from_tok, to_tok, category_slug=cat_filter)
                 if pair_res["ok"]:
+                    resolved_exact_pair = True
                     for m in pair_res["matches"]:
                         c_slug = m["category_slug"]
+                        if not _is_cat_in_pack(c_slug):
+                            continue
                         is_active_cat = active_set is None or c_slug in active_set
                         if not _is_cat_visible(c_slug):
                             inactive_matches += 1
@@ -533,8 +1038,9 @@ class CatalogIndex:
                         u_from = m["from_unit"]
                         u_to = m["to_unit"]
                         pair_active = self.is_pair_active(c_slug, u_from["unit_key"], u_to["unit_key"])
+                        pair_slug = f"{u_from['slug']}-to-{u_to['slug']}"
                         url = (
-                            f"https://www.toolbox24.org/{u_from['slug']}-to-{u_to['slug']}"
+                            f"https://www.toolbox24.org/{pair_slug}"
                             if pair_active
                             else f"https://www.toolbox24.org/{c_slug}"
                         )
@@ -543,7 +1049,8 @@ class CatalogIndex:
                             seen_ids.add(rid)
                             results.append(
                                 {
-                                    "tool_id": "convert_units",
+                                    "tool_id": pair_slug,
+                                    "execute_via": "convert_units",
                                     "result_type": "pair",
                                     "tool_type": "converter",
                                     "name": f"{u_from['name']} to {u_to['name']}",
@@ -556,8 +1063,52 @@ class CatalogIndex:
                                     "is_active_route": pair_active,
                                 }
                             )
+            elif "-to-" in clean_query.lower():
+                comb = self.resolve_combinatorial_pair_slug(clean_query)
+                if comb is not None:
+                    c_slug = comb["category_slug"]
+                    if (cat_filter is None or c_slug == cat_filter) and _is_cat_in_pack(c_slug):
+                        is_active_cat = active_set is None or c_slug in active_set
+                        if not _is_cat_visible(c_slug):
+                            inactive_matches += 1
+                        else:
+                            resolved_exact_pair = True
+                            u_from, u_to = comb["from_unit"], comb["to_unit"]
+                            results.append(
+                                {
+                                    "tool_id": comb["tool_id"],
+                                    "execute_via": "convert_units",
+                                    "result_type": "pair",
+                                    "tool_type": "converter",
+                                    "name": f"{u_from['name']} to {u_to['name']}",
+                                    "category_slug": c_slug,
+                                    "from_unit": u_from["symbol"] or u_from["unit_key"],
+                                    "to_unit": u_to["symbol"] or u_to["unit_key"],
+                                    "short_desc": f"Convert {u_from['name']} ({u_from['symbol']}) to {u_to['name']} ({u_to['symbol']}) in {comb['category_name']}",
+                                    "canonical_url": comb["canonical_url"],
+                                    "is_active": is_active_cat,
+                                    "is_active_route": comb["is_active_route"],
+                                }
+                            )
 
-        and_expr, or_expr = _build_fts_queries(query)
+        if resolved_exact_pair and results:
+            page = results[offset_clamped : offset_clamped + limit_clamped]
+            has_more = (offset_clamped + len(page)) < len(results)
+            return {
+                "query": query,
+                "total": len(results),
+                "offset": offset_clamped,
+                "limit": limit_clamped,
+                "has_more": has_more,
+                "next_offset": (offset_clamped + len(page)) if has_more else None,
+                "total_catalog_tools": total_catalog_tools,
+                "pack_filter": pack_slug,
+                "results": page,
+                "inactive_matches": inactive_matches,
+            }
+
+        and_expr, or_expr = _build_fts_queries(clean_query)
+        fetch_cap = max(50, (offset_clamped + limit_clamped) * 4)
 
         # 2. Search tools_fts (calculators, utilities, bridges)
         if tool_type in (None, "calculator", "utility", "bridge") and and_expr:
@@ -569,6 +1120,9 @@ class CatalogIndex:
             if tool_type is not None:
                 where_clauses.append("t.tool_type = ?")
                 extra_params.append(tool_type)
+            if sub_filter is not None:
+                where_clauses.append("LOWER(REPLACE(COALESCE(t.sub_category, ''), '-', '_')) = ?")
+                extra_params.append(sub_filter)
 
             sql = f"""
                 SELECT t.tool_id, t.slug, t.name, t.category_slug, t.sub_category,
@@ -581,12 +1135,14 @@ class CatalogIndex:
                 ORDER BY t.search_tier ASC, rank ASC
                 LIMIT ?
             """
-            rows = self._safe_fts_fetchall(sql, and_expr, (*extra_params, limit_clamped * 4))
+            rows = self._safe_fts_fetchall(sql, and_expr, (*extra_params, fetch_cap))
             if not rows and or_expr:
-                rows = self._safe_fts_fetchall(sql, or_expr, (*extra_params, limit_clamped * 4))
+                rows = self._safe_fts_fetchall(sql, or_expr, (*extra_params, fetch_cap))
 
             for r in rows:
                 c_slug = str(r["category_slug"])
+                if not _is_cat_in_pack(c_slug):
+                    continue
                 is_active_cat = active_set is None or c_slug in active_set
                 if not _is_cat_visible(c_slug):
                     inactive_matches += 1
@@ -598,10 +1154,12 @@ class CatalogIndex:
                 results.append(
                     {
                         "tool_id": tid,
+                        "execute_via": "execute_tool",
                         "result_type": str(r["tool_type"]),
                         "tool_type": str(r["tool_type"]),
                         "name": str(r["name"]),
                         "category_slug": c_slug,
+                        "sub_category": r["sub_category"],
                         "short_desc": str(r["short_desc"]),
                         "formula": r["formula"],
                         "iso_standard": r["iso_standard"],
@@ -611,7 +1169,7 @@ class CatalogIndex:
                 )
 
         # 3. Search categories_fts & units_fts for converters/units
-        if tool_type in (None, "converter"):
+        if tool_type in (None, "converter") and sub_filter is None:
             if and_expr:
                 cat_where = ["categories_fts MATCH ?"]
                 cat_params: list[Any] = []
@@ -631,23 +1189,31 @@ class CatalogIndex:
                     ORDER BY rank ASC
                     LIMIT ?
                 """
-                cat_rows = self._safe_fts_fetchall(cat_sql, and_expr, (*cat_params, limit_clamped * 3))
+                cat_rows = self._safe_fts_fetchall(cat_sql, and_expr, (*cat_params, fetch_cap))
                 if not cat_rows and or_expr:
-                    cat_rows = self._safe_fts_fetchall(cat_sql, or_expr, (*cat_params, limit_clamped * 3))
+                    cat_rows = self._safe_fts_fetchall(cat_sql, or_expr, (*cat_params, fetch_cap))
+
+                # Track converter:<slug> slots and their best BM25 rank (lower/more negative = better)
+                conv_slot_by_cat: dict[str, tuple[int, float]] = {}
 
                 for r in cat_rows:
                     c_slug = str(r["slug"])
+                    if not _is_cat_in_pack(c_slug):
+                        continue
                     is_active_cat = active_set is None or c_slug in active_set
                     if not _is_cat_visible(c_slug):
                         inactive_matches += 1
                         continue
-                    rid = f"cat:{c_slug}"
-                    if rid in seen_ids:
+                    conv_tid = f"converter:{c_slug}"
+                    if conv_tid in seen_ids:
                         continue
-                    seen_ids.add(rid)
+                    seen_ids.add(conv_tid)
+                    cat_rank = float(r["rank"]) if r["rank"] is not None else 0.0
+                    conv_slot_by_cat[c_slug] = (len(results), cat_rank)
                     results.append(
                         {
-                            "tool_id": f"converter:{c_slug}",
+                            "tool_id": conv_tid,
+                            "execute_via": "convert_units",
                             "result_type": "category",
                             "tool_type": "converter" if r["kind"] == "converter" else str(r["kind"]),
                             "name": str(r["name"]),
@@ -677,51 +1243,67 @@ class CatalogIndex:
                     ORDER BY rank ASC
                     LIMIT ?
                 """
-                unit_rows = self._safe_fts_fetchall(unit_sql, and_expr, (*unit_params, limit_clamped * 3))
+                unit_rows = self._safe_fts_fetchall(unit_sql, and_expr, (*unit_params, fetch_cap))
                 if not unit_rows and or_expr:
-                    unit_rows = self._safe_fts_fetchall(unit_sql, or_expr, (*unit_params, limit_clamped * 3))
+                    unit_rows = self._safe_fts_fetchall(unit_sql, or_expr, (*unit_params, fetch_cap))
 
                 for r in unit_rows:
                     c_slug = str(r["category_slug"])
+                    if not _is_cat_in_pack(c_slug):
+                        continue
                     is_active_cat = active_set is None or c_slug in active_set
                     if not _is_cat_visible(c_slug):
                         inactive_matches += 1
                         continue
                     u_key = str(r["unit_key"])
-                    rid = f"unit:{c_slug}:{u_key}"
-                    if rid in seen_ids:
+                    conv_tid = f"converter:{c_slug}"
+                    unit_rank = float(r["rank"]) if r["rank"] is not None else 0.0
+                    unit_entry = {
+                        "tool_id": conv_tid,
+                        "execute_via": "convert_units",
+                        "result_type": "unit",
+                        "tool_type": "converter",
+                        "name": f"{r['name']} ({r['symbol']})",
+                        "category_slug": c_slug,
+                        "unit_key": u_key,
+                        "symbol": str(r["symbol"]),
+                        "short_desc": f"Unit {r['name']} [{r['symbol']}] in {c_slug}",
+                        "canonical_url": f"https://www.toolbox24.org/{c_slug}",
+                        "is_active": is_active_cat,
+                    }
+                    if conv_tid in seen_ids:
+                        slot = conv_slot_by_cat.get(c_slug)
+                        if slot is not None:
+                            slot_idx, prev_rank = slot
+                            if unit_rank < prev_rank:
+                                results[slot_idx] = unit_entry
+                                conv_slot_by_cat[c_slug] = (slot_idx, unit_rank)
+                            elif "unit_key" not in results[slot_idx]:
+                                results[slot_idx]["unit_key"] = u_key
+                                results[slot_idx]["symbol"] = str(r["symbol"])
                         continue
-                    seen_ids.add(rid)
-                    results.append(
-                        {
-                            "tool_id": f"converter:{c_slug}",
-                            "result_type": "unit",
-                            "tool_type": "converter",
-                            "name": f"{r['name']} ({r['symbol']})",
-                            "category_slug": c_slug,
-                            "unit_key": u_key,
-                            "symbol": str(r["symbol"]),
-                            "short_desc": f"Unit {r['name']} [{r['symbol']}] in {c_slug}",
-                            "canonical_url": f"https://www.toolbox24.org/{c_slug}",
-                            "is_active": is_active_cat,
-                        }
-                    )
+                    seen_ids.add(conv_tid)
+                    conv_slot_by_cat[c_slug] = (len(results), unit_rank)
+                    results.append(unit_entry)
 
             # Fallback for non-alphanumeric symbol tokens (e.g., "°", "Ω", "€") when FTS yields nothing
-            if not results and query.strip():
-                for u in self.resolve_unit_token(query, category_slug=cat_filter):
+            if not results and clean_query:
+                for u in self.resolve_unit_token(clean_query, category_slug=cat_filter):
                     c_slug = u["category_slug"]
+                    if not _is_cat_in_pack(c_slug):
+                        continue
                     is_active_cat = active_set is None or c_slug in active_set
                     if not _is_cat_visible(c_slug):
                         inactive_matches += 1
                         continue
-                    rid = f"unit:{c_slug}:{u['unit_key']}"
-                    if rid in seen_ids:
+                    conv_tid = f"converter:{c_slug}"
+                    if conv_tid in seen_ids:
                         continue
-                    seen_ids.add(rid)
+                    seen_ids.add(conv_tid)
                     results.append(
                         {
-                            "tool_id": f"converter:{c_slug}",
+                            "tool_id": conv_tid,
+                            "execute_via": "convert_units",
                             "result_type": "unit",
                             "tool_type": "converter",
                             "name": f"{u['name']} ({u['symbol']})",
@@ -734,11 +1316,19 @@ class CatalogIndex:
                         }
                     )
 
-        final_results = results[:limit_clamped]
+        total_found = len(results)
+        page = results[offset_clamped : offset_clamped + limit_clamped]
+        has_more = (offset_clamped + len(page)) < total_found
         return {
             "query": query,
-            "total": len(final_results),
-            "results": final_results,
+            "total": total_found,
+            "offset": offset_clamped,
+            "limit": limit_clamped,
+            "has_more": has_more,
+            "next_offset": (offset_clamped + len(page)) if has_more else None,
+            "total_catalog_tools": total_catalog_tools,
+            "pack_filter": pack_slug,
+            "results": page,
             "inactive_matches": inactive_matches,
         }
 

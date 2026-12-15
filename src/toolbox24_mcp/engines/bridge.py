@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from toolbox24_mcp.engines.diagnostics import evaluate_bridge
 from toolbox24_mcp.engines.units import convert_to_base_unit, parse_number
 
 if TYPE_CHECKING:
@@ -261,6 +262,14 @@ def execute_bridge(
     ]
     step4 = "4. Convert to Standard Engineering Units: " + "; ".join(step4_items)
 
+    diag = evaluate_bridge(
+        category_slug=category_slug,
+        bridge_id=resolved_bridge_id,
+        val_in_base=val_in_base,
+        target_si=target_si,
+        preset_val=preset_val,
+    )
+
     return {
         "bridge_id": resolved_bridge_id,
         "category": category_slug,
@@ -280,5 +289,12 @@ def execute_bridge(
         "preset_unit": preset_unit,
         "target_si": target_si,
         "derivation_steps": [step1, step2, step3, step4],
+        "diagnostics": diag,
+        "citation": {
+            "standard": "ISO 80000",
+            "nist_reference": "NIST SP 811",
+            "codata_version": "2022",
+            "canonical_url": f"https://www.toolbox24.org/{category_slug}",
+        },
         "canonical_url": f"https://www.toolbox24.org/{category_slug}",
     }

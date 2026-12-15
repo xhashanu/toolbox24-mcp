@@ -56,18 +56,27 @@ Once `@toolbox24/mcp` exists on npmjs.com (leave `NPM_TOKEN` unset to use OIDC):
 3. Save the Trusted Publisher configuration.
    > Note: `.github/workflows/publish.yml` uses Node `24` (npm `>= 11.5.1`) with `permissions: { id-token: write, contents: read }` and performs native OIDC provenance publishing via `npm publish --provenance --access public`.
 
-### Release Checklist
-For each release (e.g. `0.2.1`), bump the version across:
-- `pyproject.toml` (`version = "0.2.1"`)
-- `src/toolbox24_mcp/__init__.py` (`__version__ = "0.2.1"`)
-- `packages/npm/package.json` (`"version": "0.2.1"`)
-- `server.json` (`"version": "0.2.1"` at root and in both `packages[]` entries)
+### Release Checklist (Staggered `main` → Tag Order)
+For each release (e.g. `0.4.1`), bump the version across:
+- `pyproject.toml` (`version = "0.4.1"`) and refresh `uv.lock` (`uv lock`)
+- `src/toolbox24_mcp/__init__.py` (`__version__ = "0.4.1"`)
+- `scripts/catalog_postprocess.py` (`SCHEMA_VERSION = "0.4.1"`)
+- `packages/npm/package.json` (`"version": "0.4.1"`) and `packages/npm/bin/toolbox24-mcp.mjs`
+- `server.json` (`"version": "0.4.1"` at root and in both `packages[]` entries; `description` must be `<= 100` chars; `remotes[0].url` must be `https://www.toolbox24.org/mcp`)
+- `Dockerfile` (`org.opencontainers.image.version="0.4.1"`)
 
-Commit, push `main`, and push the matching release tag (the workflow verifies version parity across all four files before publishing):
-```bash
-git tag v0.2.1
-git push origin v0.2.1
-```
+Run `uv run python scripts/export_from_mysql.py --patch-sqlite` so `meta.catalog_sha256` and `meta.schema_version` are synchronized — `.github/workflows/ci.yml` and `.github/workflows/publish.yml` verify version parity, `server.json` length/endpoint constraints, `mcp-name` tokens, and built-wheel `catalog.sqlite` integrity before publishing.
+
+1. Commit and push **`main` first** so `CI` and `Deploy MCP Bare-Metal` verify builds and update `https://www.toolbox24.org/mcp` to `0.4.1`:
+   ```bash
+   git push origin main
+   ```
+2. Once `CI` and `Deploy MCP Bare-Metal` are green, push the matching release tag (triggers PyPI → CDN propagation wait → npm → Official MCP Registry):
+   ```bash
+   git tag v0.4.1
+   git push origin v0.4.1
+   ```
+3. Legacy subdomain note: configure a **`308 Permanent Redirect`** (not `301`/`302`, which downgrade `POST` to `GET`) from `https://mcp.toolbox24.org/*` → `https://www.toolbox24.org/$1` in Cloudflare or Nginx (see `deploy/nginx-mcp.conf`).
 
 ---
 

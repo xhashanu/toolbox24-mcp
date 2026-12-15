@@ -27,17 +27,25 @@ const packageSpec =
     ? `toolbox24-mcp==${versionOverride}`
     : pkgVersion
       ? `toolbox24-mcp==${pkgVersion}`
-      : "toolbox24-mcp>=0.2.0,<1.0.0");
+      : "toolbox24-mcp>=0.4.1,<1.0.0");
+
+// Detect whether we are running interactive CLI subcommands/flags vs stdio MCP JSON-RPC mode
+const _CLI_SUBCOMMANDS = new Set(["setup", "status", "enable", "disable", "--version", "-V", "--help", "-h"]);
+const isStdioMcpMode =
+  !extraArgs.some((a) => _CLI_SUBCOMMANDS.has(a)) &&
+  !(extraArgs.includes("--transport") && extraArgs.includes("http"));
 
 function findBinCandidates(name) {
   const home = homedir();
   const isWin = process.platform === "win32";
   const binName = isWin ? `${name}.exe` : name;
+  const localAppData = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
   const extraPaths = isWin
     ? [
         join(home, ".local", "bin", binName),
         join(home, ".cargo", "bin", binName),
-        join(process.env.LOCALAPPDATA || join(home, "AppData", "Local"), "Programs", "uv", binName),
+        join(localAppData, "Programs", "uv", binName),
+        join(localAppData, "Microsoft", "WinGet", "Links", binName),
       ]
     : [
         join(home, ".local", "bin", binName),
@@ -77,10 +85,11 @@ const candidates = [
   {
     cmd: process.platform === "win32" ? "python" : "python3",
     args: ["-m", "toolbox24_mcp", ...extraArgs],
+    isPythonFallback: true,
   },
   ...(process.platform === "win32"
     ? []
-    : [{ cmd: "python", args: ["-m", "toolbox24_mcp", ...extraArgs] }]),
+    : [{ cmd: "python", args: ["-m", "toolbox24_mcp", ...extraArgs], isPythonFallback: true }]),
 ];
 
 let activeChild = null;
@@ -104,9 +113,10 @@ function launch(index) {
     process.exit(1);
   }
 
-  const { cmd, args } = candidates[index];
+  const candidate = candidates[index];
+  const { cmd, args, isPythonFallback } = candidate;
   const child = spawn(cmd, args, {
-    stdio: "inherit",
+    stdio: isStdioMcpMode ? ["inherit", "pipe", "inherit"] : "inherit",
     windowsHide: true,
     env: {
       ...process.env,
@@ -114,6 +124,40 @@ function launch(index) {
     },
   });
   activeChild = child;
+
+  // Line-buffered UTF-8 JSON-RPC stdout frame guard in stdio MCP mode
+  if (isStdioMcpMode && child.stdout) {
+    let stdoutBuf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk;
+      let nlIdx;
+      while ((nlIdx = stdoutBuf.indexOf("\n")) !== -1) {
+        const line = stdoutBuf.slice(0, nlIdx);
+        stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+        const trimmed = line.trim();
+        if (!trimmed) {
+          continue;
+        }
+        if (trimmed.startsWith("{") && trimmed.includes('"jsonrpc"')) {
+          process.stdout.write(`${line}\n`);
+        } else {
+          process.stderr.write(`${line}\n`);
+        }
+      }
+    });
+    child.stdout.on("end", () => {
+      const trimmed = stdoutBuf.trim();
+      if (trimmed) {
+        if (trimmed.startsWith("{") && trimmed.includes('"jsonrpc"')) {
+          process.stdout.write(`${stdoutBuf}\n`);
+        } else {
+          process.stderr.write(`${stdoutBuf}\n`);
+        }
+      }
+      stdoutBuf = "";
+    });
+  }
 
   child.on("error", (err) => {
     if (err && err.code === "ENOENT") {
@@ -127,6 +171,11 @@ function launch(index) {
 
   child.on("exit", (code, signal) => {
     activeChild = null;
+    // On Windows, Microsoft Store python.exe AppExecutionAlias exits with code 9009 instead of ENOENT
+    if (process.platform === "win32" && isPythonFallback && code === 9009) {
+      launch(index + 1);
+      return;
+    }
     if (signal) {
       if (process.platform === "win32") {
         process.exit(1);

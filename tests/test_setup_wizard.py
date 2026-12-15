@@ -83,4 +83,4 @@ def test_cli_enable_disable_status(tmp_path, monkeypatch, capsys):
     assert cli_main(["status"]) == 0
     out = capsys.readouterr().out
     assert "ToolBox24 MCP v" in out
-    assert "/ 1,500 tokens" in out
+    assert "/ 8,000 tokens" in out

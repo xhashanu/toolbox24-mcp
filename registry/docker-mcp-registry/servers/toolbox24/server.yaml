@@ -12,7 +12,7 @@ meta:
     - converter
 about:
   title: ToolBox24 Metrology & Engineering
-  description: ISO 80000 & NIST SP 811 unit converter (139,000+ routes across 93 categories), 78 Engineering Bridges, 76 calculators, and developer utilities.
+  description: ISO 80000 & NIST SP 811 unit converter (140,000+ tools across 93 categories), 78 Engineering Bridges, 97 scientific calculators, and 175 utilities.
 source:
   project: https://github.com/xhashanu/toolbox24-mcp
   commit: <COMMIT_SHA>

@@ -81,6 +81,7 @@ def test_stdio_subprocess_zero_stdout_leakage_and_list_changed():
             "get_tool_schema",
             "list_categories",
             "manage_categories",
+            "resolve_unit_symbol",
             "search_tools",
         ]
     finally:

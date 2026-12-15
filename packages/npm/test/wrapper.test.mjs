@@ -108,6 +108,7 @@ test("thin npm wrapper launches toolbox24-mcp and serves MCP tools over stdio", 
     "get_tool_schema",
     "list_categories",
     "manage_categories",
+    "resolve_unit_symbol",
     "search_tools",
   ]);
 });

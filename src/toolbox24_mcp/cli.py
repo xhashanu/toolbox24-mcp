@@ -82,6 +82,7 @@ def _cmd_status() -> int:
     with CatalogIndex(mode="stdio") as idx:
         all_cats = idx.get_all_categories()
         known = frozenset(str(c["slug"]) for c in all_cats)
+        integrity = idx.get_catalog_integrity()
         cfg = resolve_config(all_known_categories=known)
         srv = create_server(transport_mode="stdio", index=idx)
         tools = asyncio.run(srv.list_tools())
@@ -92,9 +93,11 @@ def _cmd_status() -> int:
         tokens = math.ceil(len(payload) / 3.8)
 
     print(f"ToolBox24 MCP v{__version__}")
+    print(f"Catalog schema:    {integrity.get('schema_version')} (sha256: {integrity.get('catalog_sha256', '')[:16]}...)")
+    print(f"Catalog tools:     {integrity.get('total_catalog_tools')} ({integrity.get('total_active_pairs')} routes + {integrity.get('total_bridges')} bridges + {integrity.get('total_tools')} tools)")
     print(f"Config source:     {cfg.source}")
     print(f"Active categories: {len(cfg.active_categories)} / {len(known)}")
-    print(f"tools/list size:   {len(payload)} chars (~{tokens} / 1,500 tokens)")
+    print(f"tools/list size:   {len(payload)} chars (~{tokens} / 8,000 tokens)")
     return 0
 
 

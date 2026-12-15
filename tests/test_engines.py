@@ -36,16 +36,16 @@ async def test_execute_utilities_and_ssrf_guard():
         srv = create_server(transport_mode="stdio", all_categories=True, index=idx)
 
         enc = await srv.call_tool("execute_tool", {"tool_id": "base64-encoder", "params": {"text": "hello"}})
-        assert enc.structured_content["result"] == "aGVsbG8="
+        assert enc.structured_content["outputs"]["result"] == "aGVsbG8="
 
         dec = await srv.call_tool("execute_tool", {"tool_id": "base64-decoder", "params": {"text": "aGVsbG8="}})
-        assert dec.structured_content["result"] == "hello"
+        assert dec.structured_content["outputs"]["result"] == "hello"
 
         case = await srv.call_tool("execute_tool", {"tool_id": "case-converter", "params": {"text": "Hello World", "mode": "snake"}})
-        assert case.structured_content["result"] == "hello_world"
+        assert case.structured_content["outputs"]["result"] == "hello_world"
 
         sha = await srv.call_tool("execute_tool", {"tool_id": "sha256-generator", "params": {"text": "abc"}})
-        assert sha.structured_content["hexdigest"].startswith("ba7816bf8f01")
+        assert sha.structured_content["outputs"]["hexdigest"].startswith("ba7816bf8f01")
 
         # SSRF guard blocks loopback and cloud metadata IPs
         with pytest.raises(ToolError, match="SSRF blocked"):

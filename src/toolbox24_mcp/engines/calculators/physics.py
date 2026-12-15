@@ -8,6 +8,8 @@ from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+from toolbox24_mcp.engines.diagnostics import evaluate_reynolds
+
 R_GAS = 8.314462618  # J/(mol·K) CODATA 2022
 G_STD = 9.80665  # m/s²
 
@@ -190,8 +192,8 @@ def _calc_reynolds_number(params: dict[str, Any]) -> dict[str, Any]:
     if mu <= 0:
         raise ToolError("viscosity_pa_s must be > 0.")
     re = (rho * v * d) / mu
-    regime = "laminar" if re < 2300 else ("transitional" if re <= 4000 else "turbulent")
-    return {"reynolds_number": re, "flow_regime": regime}
+    diag = evaluate_reynolds(re)
+    return {"reynolds_number": re, "flow_regime": diag["regime"], "diagnostics": diag}
 
 
 def _calc_specific_heat(params: dict[str, Any]) -> dict[str, Any]:
@@ -215,7 +217,25 @@ def _calc_beam_deflection(params: dict[str, Any]) -> dict[str, Any]:
         defl = (load_n * length_m**3) / (3.0 * denom)
     else:
         defl = (load_n * length_m**3) / (48.0 * denom)
-    return {"support": support, "max_deflection_m": defl, "max_deflection_mm": defl * 1000.0}
+    span_limit = length_m / 360.0
+    status = "WARN" if defl > span_limit else "OK"
+    diag = {
+        "status": status,
+        "regime": "exceeds_L_over_360" if status == "WARN" else "within_L_over_360",
+        "physical_bounds_ok": True,
+        "safety_margin": round(span_limit / defl, 3) if defl > 0 else None,
+        "warnings": (
+            [f"Deflection ({defl * 1000:.2f} mm) exceeds L/360 serviceability limit ({span_limit * 1000:.2f} mm)."]
+            if status == "WARN"
+            else []
+        ),
+        "recommendations": (
+            ["Increase section moment of inertia I or select a stiffer modulus E."]
+            if status == "WARN"
+            else []
+        ),
+    }
+    return {"support": support, "max_deflection_m": defl, "max_deflection_mm": defl * 1000.0, "diagnostics": diag}
 
 
 def _calc_projectile_motion(params: dict[str, Any]) -> dict[str, Any]:

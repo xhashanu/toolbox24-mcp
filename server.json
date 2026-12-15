@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "org.toolbox24/mcp",
   "title": "ToolBox24 Metrology & Engineering",
-  "description": "ISO 80000 / NIST SP 811 unit converter (139,000+ routes), 78 Engineering Bridges & 76 calculators",
+  "description": "ISO 80000 / NIST SP 811 unit converter (140k+ routes), 78 Engineering Bridges & 97 calculators",
   "repository": {
     "url": "https://github.com/xhashanu/toolbox24-mcp",
     "source": "github"
   },
   "websiteUrl": "https://www.toolbox24.org",
-  "version": "0.3.0",
+  "version": "0.4.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@toolbox24/mcp",
-      "version": "0.3.0",
+      "version": "0.4.1",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -22,7 +22,7 @@
     {
       "registryType": "pypi",
       "identifier": "toolbox24-mcp",
-      "version": "0.3.0",
+      "version": "0.4.1",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
