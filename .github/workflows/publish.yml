@@ -29,12 +29,14 @@ jobs:
           npm_ver = json.loads(pathlib.Path("packages/npm/package.json").read_text("utf-8"))["version"]
           srv = json.loads(pathlib.Path("server.json").read_text("utf-8"))
           srv_ver = srv["version"]
+          pkg_versions = {p["identifier"]: p["version"] for p in srv.get("packages", [])}
 
           versions = {
               "pyproject.toml": pyproject_ver,
               "__init__.py": init_ver,
               "packages/npm/package.json": npm_ver,
               "server.json": srv_ver,
+              **{f"server.json[{k}]": v for k, v in pkg_versions.items()},
           }
           ref_name = os.environ.get("GITHUB_REF_NAME", "")
           if ref_name.startswith("v"):
@@ -97,6 +99,7 @@ jobs:
             npm publish --access public
           else
             echo "NPM_TOKEN not set — publishing @toolbox24/mcp using npm OIDC Trusted Publishing..."
+            unset NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG
             npm publish --provenance --access public
           fi
 

@@ -13,6 +13,8 @@ Requires [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (`uvx`)
 npx -y @toolbox24/mcp
 ```
 
+Or connect directly to the hosted anonymous Streamable HTTP endpoint at `https://www.toolbox24.org/mcp`.
+
 ## MCP Client Configuration
 
 ### Claude Desktop / Cursor / Antigravity

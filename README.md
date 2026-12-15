@@ -1,9 +1,11 @@
 <!-- mcp-name: org.toolbox24/mcp -->
 # ToolBox24 MCP Server
 
+[![ToolBox24 MCP Server on Glama](https://glama.ai/mcp/servers/@xhashanu/toolbox24-mcp/badge)](https://glama.ai/mcp/servers/@xhashanu/toolbox24-mcp)
+
 ISO 80000 & NIST SP 811 scientific unit converter and metrology MCP server — single Python codebase published to **PyPI** (`toolbox24-mcp`) with a zero-dependency thin **npm** launcher (`@toolbox24/mcp`).
 
-Converts physical quantities across **75 ISO 80000 categories** through coherent SI base units using exact decimal/rational arithmetic, returning IEEE 754 values, full-precision strings, step-by-step SI derivation proofs, and academic citations (`ISO 80000`, `NIST SP 811`, `CODATA 2022`).
+Converts physical quantities across **93 categories (139,000+ routes)** through coherent SI base units using exact decimal/rational arithmetic, returning IEEE 754 values, full-precision strings, step-by-step SI derivation proofs, and academic citations (`ISO 80000`, `NIST SP 811`, `CODATA 2022`).
 
 ## Quick Start
 
@@ -82,6 +84,11 @@ uvx toolbox24-mcp status             # Show active categories and exact tools/li
 uvx toolbox24-mcp enable torque      # Toggle categories from CLI
 uvx toolbox24-mcp --transport http   # Run stateless Streamable HTTP server on /mcp
 ```
+
+## Remote Streamable HTTP & Glama Inspector
+
+- **Anonymous Streamable HTTP Endpoint:** `https://www.toolbox24.org/mcp`
+- **Glama MCP Server Listing:** [glama.ai/mcp/servers/@xhashanu/toolbox24-mcp](https://glama.ai/mcp/servers/@xhashanu/toolbox24-mcp) — browse the server's tools, check its quality score, or test it online using the [Glama MCP Inspector](https://glama.ai/mcp/inspector).
 
 ## Publishing & Registry Distribution
 
