@@ -41,11 +41,50 @@ def validate_public_host(host: str) -> list[str]:
     for info in infos:
         ip_str = str(info[4][0])
         ip_obj = ipaddress.ip_address(ip_str)
-        if any(ip_obj in net for net in _BLOCKED_NETS) or ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local:
+        if (
+            any(ip_obj in net for net in _BLOCKED_NETS)
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
             raise ToolError(f"SSRF blocked: {cleaned!r} resolves to non-public IP {ip_str}.")
         if ip_str not in ips:
             ips.append(ip_str)
     return ips
+
+
+class _SSRFGuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that enforces http/https, max hops, and SSRF validation per redirect hop."""
+
+    max_redirects = 5
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        hops = int(getattr(req, "_ssrf_hops", 0)) + 1
+        if hops > self.max_redirects:
+            raise ToolError(f"SSRF blocked: exceeded maximum redirect hops ({self.max_redirects}).")
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ToolError(f"SSRF blocked: unsupported redirect URL scheme in {newurl!r}.")
+        validate_public_host(parsed.hostname)
+        next_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if next_req is not None:
+            next_req._ssrf_hops = hops
+        return next_req
+
+
+def _build_ssrf_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_SSRFGuardedRedirectHandler())
 
 
 def _extract_host(raw: str) -> tuple[str, str]:
@@ -66,9 +105,24 @@ def execute(func_name: str, params: dict[str, Any], *, context: dict[str, Any] |
         mime, enc = mimetypes.guess_type(filename)
         return {"filename": filename, "mime_type": mime or "application/octet-stream", "encoding": enc}
     if func_name == "password_strength_checker":
-        from toolbox24_mcp.engines.calculators.cs_net import execute as cs_exec
-
-        return cs_exec("password-entropy", params)
+        pwd = str(params.get("password", ""))
+        issues: list[str] = []
+        if len(pwd) < 8:
+            issues.append("Length is below NIST SP 800-63B 8-character minimum.")
+        if len(set(pwd)) <= 2 and pwd:
+            issues.append("Very low character diversity (<= 2 unique characters).")
+        if any(pwd[i] == pwd[i + 1] == pwd[i + 2] for i in range(max(0, len(pwd) - 2))):
+            issues.append("Contains 3+ consecutive identical characters.")
+        return {
+            "length": len(pwd),
+            "unique_characters": len(set(pwd)),
+            "meets_nist_min_length_8": len(pwd) >= 8,
+            "structural_issues": issues,
+            "note": (
+                "Structural policy check only (NIST SP 800-63B length/repetition check). "
+                "Does not check breached-password corpora, dictionary words, or estimate crack time."
+            ),
+        }
     if func_name == "gravatar_checker":
         email = str(params.get("email", params.get("input", ""))).strip().lower()
         md5 = hashlib.md5(email.encode("utf-8")).hexdigest()
@@ -99,16 +153,23 @@ def execute(func_name: str, params: dict[str, Any], *, context: dict[str, Any] |
         return {"host": host, "subject": cert.get("subject"), "issuer": cert.get("issuer"), "notAfter": cert.get("notAfter")}
     if func_name in ("http_headers_lookup", "brotli_checker", "http2_checker", "url_redirect_checker", "meta_tags_checker", "safe_url_checker", "google_cache_checker", "ping", "whois_lookup"):
         req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "ToolBox24-MCP/0.2", "Accept-Encoding": "br, gzip"})
+        opener = _build_ssrf_opener()
         try:
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
+            with opener.open(req, timeout=5.0) as resp:
+                final_url = resp.geturl()
+                final_parsed = urllib.parse.urlparse(final_url)
+                if final_parsed.hostname:
+                    validate_public_host(final_parsed.hostname)
                 headers = {k.lower(): v for k, v in resp.headers.items()}
                 return {
                     "url": url,
-                    "final_url": resp.geturl(),
+                    "final_url": final_url,
                     "status": resp.status,
                     "brotli_supported": "br" in headers.get("content-encoding", ""),
                     "headers": headers,
                 }
+        except ToolError:
+            raise
         except OSError as exc:
             raise ToolError(f"HTTP check failed for {url}: {exc}") from exc
     raise ToolError(f"Unknown checker utility: {func_name!r}")

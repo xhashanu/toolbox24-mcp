@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import importlib
+import importlib.util
 import json
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
@@ -25,8 +26,10 @@ def register_resources(
     server: MCPServer,
     index: CatalogIndex,
     resolve_cfg: Callable[[None], ActiveConfig],
+    server_meta: dict[str, Any] | None = None,
 ) -> None:
     """Register read-only toolbox24:// JSON resources on an MCPServer instance."""
+    meta_cfg = dict(server_meta or {})
 
     @server.resource(
         "toolbox24://catalog/meta",
@@ -161,3 +164,91 @@ def register_resources(
     def resource_reference_dataset(dataset: str) -> str:
         ds_mod = importlib.import_module("toolbox24_mcp.engines.datasets")
         return _json_dumps(ds_mod.get_reference_dataset(dataset))
+
+    @server.resource(
+        "toolbox24://server/info",
+        name="server_info",
+        title="Server Info & Catalog Version",
+        description="Server version, transport mode, catalog schema_version, and canonical catalog_sha256.",
+        mime_type="application/json",
+    )
+    def resource_server_info() -> str:
+        integrity = index.get_catalog_integrity()
+        return _json_dumps(
+            {
+                "name": "toolbox24-mcp",
+                "version": __version__,
+                "transport_mode": meta_cfg.get("transport_mode", "stdio"),
+                **integrity,
+            }
+        )
+
+    @server.resource(
+        "toolbox24://server/capabilities",
+        name="server_capabilities",
+        title="Server Capabilities & Optional Extras",
+        description="Supported engines, search modes, pipeline features, and optional dependencies (pillow, CoolProp).",
+        mime_type="application/json",
+    )
+    def resource_server_capabilities() -> str:
+        has_pillow = importlib.util.find_spec("PIL") is not None
+        has_coolprop = importlib.util.find_spec("CoolProp") is not None
+        return _json_dumps(
+            {
+                "tools": [
+                    "convert_units",
+                    "resolve_unit_symbol",
+                    "list_categories",
+                    "search_tools",
+                    "get_tool_schema",
+                    "execute_tool",
+                    "manage_categories",
+                    "smart_solve",
+                ],
+                "search_modes": ["auto", "exact", "keyword", "semantic"],
+                "pipeline_features": ["$prev", "$steps[i]", "$vars.<name>", "when", "assert_checks", "compact"],
+                "network_checkers_enabled": not bool(meta_cfg.get("disable_network_checkers", False)),
+                "optional_extras": {"pillow": has_pillow, "coolprop": has_coolprop},
+            }
+        )
+
+    @server.resource(
+        "toolbox24://server/limits",
+        name="server_limits",
+        title="Execution Limits & Security Bounds",
+        description="Pipeline step/timeout ceilings, media byte/pixel caps, SSRF redirect limits, and pagination bounds.",
+        mime_type="application/json",
+    )
+    def resource_server_limits() -> str:
+        pipe_mod = importlib.import_module("toolbox24_mcp.engines.pipeline")
+        media_mod = importlib.import_module("toolbox24_mcp.engines.utilities.media")
+        return _json_dumps(
+            {
+                "max_pipeline_steps": pipe_mod.MAX_PIPELINE_STEPS,
+                "pipeline_timeout_seconds": pipe_mod._DEFAULT_PIPELINE_TIMEOUT_S,
+                "search_limit_max": 25,
+                "max_image_bytes": media_mod.MAX_IMAGE_BYTES,
+                "max_image_pixels": media_mod.MAX_IMAGE_PIXELS,
+                "ssrf_max_redirects": 5,
+            }
+        )
+
+    @server.resource(
+        "toolbox24://server/health",
+        name="server_health",
+        title="Server Health & Catalog Integrity Check",
+        description="Live SQLite catalog health check, row counts, and active category scope.",
+        mime_type="application/json",
+    )
+    def resource_server_health() -> str:
+        cfg = resolve_cfg(None)
+        integrity = index.get_catalog_integrity()
+        return _json_dumps(
+            {
+                "status": "ok",
+                "catalog_sha256": integrity.get("catalog_sha256", ""),
+                "total_catalog_tools": index.get_total_catalog_tools(),
+                "active_categories_count": len(cfg.active_categories),
+                "scope_source": cfg.source,
+            }
+        )

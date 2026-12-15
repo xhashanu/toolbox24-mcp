@@ -136,9 +136,9 @@ def test_stdio_end_to_end_protocol_resources_batch_pipeline_and_self_correcting_
     # 1. Initialize exposes catalog_sha256
     assert "catalog_sha256=" in responses[1]["result"]["instructions"]
 
-    # 2. All 7 tools have strict outputSchema
+    # 2. All 8 tools have strict outputSchema
     tools = responses[2]["result"]["tools"]
-    assert len(tools) == 7
+    assert len(tools) == 8
     assert all(t["outputSchema"]["additionalProperties"] is False for t in tools)
 
     # 3. Resources list & read catalog/meta
@@ -195,7 +195,7 @@ def test_http_security_origin_guard_body_cap_and_healthz():
                 card = card_resp.json()
                 assert card["serverInfo"]["version"] == __version__
                 assert card["endpoint"] == "https://www.toolbox24.org/mcp"
-                assert len(card["tools"]) == 7
+                assert len(card["tools"]) == 8
                 assert any(t["name"] == "resolve_unit_symbol" for t in card["tools"])
 
             # 3. Unauthorized browser Origin rejected with 403 on /mcp
@@ -222,7 +222,7 @@ def test_http_security_origin_guard_body_cap_and_healthz():
             assert good.headers.get("access-control-allow-origin") == "http://localhost:3000"
             assert "Mcp-Session-Id" in (good.headers.get("access-control-expose-headers") or "")
             parsed = _parse_mcp_http(good)
-            assert len(parsed["result"]["tools"]) == 7
+            assert len(parsed["result"]["tools"]) == 8
 
             # 4. Oversized body (> 4096 bytes) rejected with 413
             big_payload = {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {"pad": "x" * 5000}}

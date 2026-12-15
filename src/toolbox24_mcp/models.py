@@ -177,13 +177,14 @@ class ListCategoriesResult(BaseModel):
     include_inactive: bool = Field(description="Whether inactive categories were included in the listing.")
     available_packs: list[str] = Field(description="Valid domain pack slugs accepted by search_tools(pack=...) and manage_categories.")
     groups: list[dict[str, Any]] = Field(description="Summary counts across all 9 scientific and engineering discipline groups.")
-    categories: list[dict[str, Any]] = Field(description="Matching category entries with slug, kind, coherent_si_unit, unit_count, active_pair_count, tool_count, and bridge_id.")
+    categories: list[dict[str, Any]] = Field(description="Matching category entries with slug, kind, coherent_si_unit, unit_count, registered_tool_count, virtual_route_count, active_route_count, executable_tool_count, and bridge_id.")
 
 
 class SearchToolsResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(description="Original keyword or unit-pair query string (empty string in browse mode).")
+    search_mode: str = Field(default="auto", description="Search ranking mode applied: 'auto', 'exact', 'keyword', or 'semantic'.")
     total: int = Field(description="Total matching tools/routes across the filtered scope (including virtual converter pairs in browse mode).")
     offset: int = Field(description="Zero-based pagination offset applied to this page.")
     limit: int = Field(description="Maximum number of results requested for this page (1-25).")
@@ -191,7 +192,7 @@ class SearchToolsResult(BaseModel):
     next_offset: int | None = Field(default=None, description="Next offset value to fetch the following page, or null on the final page.")
     total_catalog_tools: int = Field(description="Total addressable tools in the full ToolBox24 catalog (140,000+).")
     pack_filter: str | None = Field(default=None, description="Applied domain pack slug filter, if any.")
-    results: list[dict[str, Any]] = Field(description="Paginated tool summaries with exact tool_id, execute_via, tool_type, category_slug, short_desc, and canonical_url.")
+    results: list[dict[str, Any]] = Field(description="Paginated tool summaries with exact tool_id, execute_via, tool_type, category_slug, relevance_score, match_reason, short_desc, and canonical_url.")
     inactive_matches: int = Field(description="Count of additional matches hidden in inactive categories (set include_inactive=true to reveal).")
     scope_source: str = Field(description="Configuration source that determined active category scope.")
 
@@ -240,6 +241,15 @@ class ExecuteToolResult(BaseModel):
         description="Zero-based index of the first failing step in a pipeline, or null on full success.",
     )
     note: str | None = Field(default=None, description="Optional scope or operational advisory note.")
+    success: bool = Field(default=True, description="True when execution completed without pipeline or bound failure.")
+    provenance: dict[str, Any] | None = Field(
+        default=None,
+        description="Scientific provenance metadata (formula, standard, data_source) for the executed tool.",
+    )
+    execution: dict[str, Any] | None = Field(
+        default=None,
+        description="Execution timing and catalog integrity metadata (duration_ms, schema_version, catalog_sha256).",
+    )
 
 
 class ManageCategoriesResult(BaseModel):
@@ -262,3 +272,18 @@ class ManageCategoriesResult(BaseModel):
     )
     meta: dict[str, Any] | None = Field(default=None, description="Transport and config path metadata.")
     note: str | None = Field(default=None, description="Operational guidance note.")
+
+
+class SmartSolveResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    success: bool = Field(description="True when the request was resolved and executed cleanly.")
+    intent: str = Field(description="Detected computational intent (e.g. unit_conversion, engineering_bridge_chain, scientific_calculator).")
+    selected_tool: str | None = Field(default=None, description="Primary catalog tool_id or convert_units selected.")
+    plan_steps: list[str] = Field(description="Ordered deterministic execution plan steps taken.")
+    extracted_inputs: dict[str, Any] = Field(description="Quantities, units, and parameters extracted from the request.")
+    outputs: dict[str, Any] = Field(description="Computed outputs and optional target unit conversions.")
+    diagnostics: dict[str, Any] | None = Field(default=None, description="Engineering diagnostics and physical-bounds validation.")
+    recommended_next_tools: list[str] = Field(description="Suggested follow-up catalog tool_id identifiers.")
+    citation: dict[str, str] = Field(description="Reference standards and canonical toolbox24.org URL.")
+    execution: dict[str, Any] | None = Field(default=None, description="Execution timing metadata (duration_ms).")

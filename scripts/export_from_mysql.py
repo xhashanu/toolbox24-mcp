@@ -683,14 +683,36 @@ def build_bridge_schema(cfg: dict[str, Any]) -> tuple[str, str]:
     preset_keys = list((cfg.get("presets") or {}).keys())
     default_preset = cfg.get("default_preset_key") or (preset_keys[0] if preset_keys else "custom")
     props: dict[str, Any] = {
-        "value": {"type": "number", "description": f"{cfg['input_var_name']} ({cfg['input_base_unit']})"},
-        "input_unit": {"type": "string", "description": f"Optional unit in {cfg['category_slug']}"},
-        "preset": {"type": "string", "enum": preset_keys, "default": default_preset},
-        "custom_value": {"type": "number", "description": f"Used when preset='custom' ({cfg['preset_unit']})"},
+        "value": {
+            "type": "number",
+            "description": f"{cfg['input_var_name']} ({cfg['input_base_unit']}).",
+            "examples": [10, 100],
+        },
+        "input_unit": {"type": "string", "description": f"Optional input unit in {cfg['category_slug']} (defaults to {cfg['input_base_unit']})."},
+        "preset": {
+            "type": "string",
+            "enum": preset_keys,
+            "default": default_preset,
+            "description": f"Engineering preset in {cfg['preset_unit'] or 'SI'} (select 'custom' and supply custom_value to override).",
+        },
+        "custom_value": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": f"Required positive value ({cfg['preset_unit'] or 'SI'}) when preset='custom'.",
+            "examples": [1.0, 0.05],
+        },
     }
     if cfg.get("allow_reverse"):
-        props["direction"] = {"type": "string", "enum": ["forward", "reverse"], "default": "forward"}
-    schema = {"type": "object", "properties": props, "required": ["value"]}
+        props["direction"] = {
+            "type": "string",
+            "enum": ["forward", "reverse"],
+            "default": "forward",
+            "description": "Calculation direction ('forward' or 'reverse').",
+        }
+    schema: dict[str, Any] = {"type": "object", "properties": props, "required": ["value"]}
+    if "custom" in preset_keys:
+        schema["if"] = {"properties": {"preset": {"const": "custom"}}}
+        schema["then"] = {"required": ["custom_value"]}
     example = {"value": 10, "preset": default_preset}
     return (
         json.dumps(schema, separators=(",", ":"), ensure_ascii=False),
@@ -1409,7 +1431,7 @@ def patch_existing_sqlite(db_path: Path) -> None:
     finally:
         conn.close()
     size_bytes = db_path.stat().st_size
-    assert size_bytes < MAX_CATALOG_BYTES, (
+    assert size_bytes <= MAX_CATALOG_BYTES, (
         f"catalog.sqlite ({size_bytes} bytes) exceeds 1.5 MB ({MAX_CATALOG_BYTES} bytes)"
     )
     print(

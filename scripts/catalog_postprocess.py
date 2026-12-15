@@ -13,7 +13,7 @@ import sqlite3
 from fractions import Fraction
 from typing import Any
 
-SCHEMA_VERSION = "0.4.22"
+SCHEMA_VERSION = "0.5.1"
 
 # Exact NIST SP 811 lbf/in²: (0.45359237 kg * 9.80665 m/s²) / (0.0254 m)² = 8896443230521 / 1290320000 Pa
 _PSI_FACTOR = Fraction(8896443230521, 1290320000)
@@ -201,6 +201,7 @@ DATASET_TOOLS: tuple[dict[str, Any], ...] = (
                 "temperature_c": {"type": "number"},
                 "temperature_k": {"type": "number"},
                 "pressure_pa": {"type": "number", "default": 101325.0},
+                "backend": {"type": "string", "enum": ["auto", "coolprop", "table"], "default": "auto", "description": "Property backend ('auto', 'coolprop' full EOS, or 'table' saturation interpolation)."},
             },
         },
         "example": {"fluid": "water", "temperature_c": 100.0},
@@ -445,6 +446,267 @@ def apply_catalog_postprocess(conn: sqlite3.Connection) -> dict[str, Any]:
                 tid,
             ),
         )
+
+    # 3c. P0/P1/P2 Bridge & Calculator Scientific Corrections + Realistic Examples + Metadata
+    # Fix radiation_equivalent_energy: Sv -> Gy via D = H / w_R (ICRP Publication 103)
+    rad_eq_cfg = {
+        "engine_id": "radiation_equivalent_energy",
+        "badge": "Radiological Protection & ICRP 103 Weighting",
+        "title": "Equivalent Dose to Physical Absorbed Dose Bridge",
+        "description": "Convert radiation-protection equivalent dose H (Sv) to physical absorbed dose D = H / w_R (Gy) using ICRP Publication 103 radiation weighting factors (w_R). Equivalent dose does not represent physical thermal energy.",
+        "governing_law_forward": "D = H / w_R",
+        "governing_law_reverse": "H = D × w_R",
+        "operation": "divide",
+        "input_var": "H",
+        "input_var_name": "Radiation Equivalent Dose",
+        "input_base_unit": "Sv",
+        "preset_var": "w_R",
+        "preset_var_name": "ICRP 103 Radiation Weighting Factor",
+        "preset_unit": "Sv/Gy",
+        "constant_symbol": None,
+        "constant_value": 1,
+        "constant_unit": None,
+        "is_temperature_affine": False,
+        "output_var": "D",
+        "output_var_name": "Physical Absorbed Dose",
+        "output_base_unit": "Gy",
+        "primary_output_key": "grays",
+        "primary_output_symbol": "Gy",
+        "allow_reverse": True,
+        "dimensional_transformation": "[Sv] ÷ [w_R] → [Gy]",
+        "presets": {
+            "photons_electrons": {"label": "Photons, Electrons & Muons (w_R = 1)", "value": 1.0, "ref_condition": "w_R = 1 (ICRP 103)"},
+            "protons": {"label": "Protons & Charged Pions (w_R = 2)", "value": 2.0, "ref_condition": "w_R = 2 (ICRP 103)"},
+            "neutrons_fission": {"label": "Fission Neutrons ~1 MeV (w_R = 10)", "value": 10.0, "ref_condition": "w_R = 10 (ICRP 103)"},
+            "alpha_heavy_ions": {"label": "Alpha Particles & Heavy Ions (w_R = 20)", "value": 20.0, "ref_condition": "w_R = 20 (ICRP 103)"},
+            "custom": {"label": "Custom Radiation Weighting Factor w_R...", "value": 1.0, "ref_condition": "User defined"},
+        },
+        "default_preset_key": "photons_electrons",
+        "outputs": {
+            "grays": {"badge": "SI Absorbed Dose", "symbol": "Gy", "name": "Grays", "factor_from_si": 1, "precision": 6},
+            "milligrays": {"badge": "Clinical Dosimetry", "symbol": "mGy", "name": "Milligrays", "factor_from_si": 1000, "precision": 4},
+            "micrograys": {"badge": "Environmental", "symbol": "µGy", "name": "Micrograys", "factor_from_si": 1000000, "precision": 4},
+            "rads": {"badge": "CGS / Legacy", "symbol": "rad", "name": "Rads", "factor_from_si": 100, "precision": 4},
+        },
+        "target_hub_slug": "radiation-absorbed-dose",
+        "category_slug": "radiation-equivalent-dose",
+    }
+    conn.execute(
+        "UPDATE bridges SET config_json = ? WHERE bridge_id = 'radiation_equivalent_energy'",
+        (json.dumps(rad_eq_cfg, separators=(",", ":"), ensure_ascii=False),),
+    )
+    rad_eq_schema = {
+        "type": "object",
+        "properties": {
+            "value": {"type": "number", "minimum": 0, "description": "Radiation Equivalent Dose (Sv)"},
+            "input_unit": {"type": "string", "description": "Optional unit in radiation-equivalent-dose"},
+            "preset": {"type": "string", "enum": list(rad_eq_cfg["presets"].keys()), "default": "photons_electrons"},
+            "custom_value": {"type": "number", "exclusiveMinimum": 0, "description": "Custom w_R weighting factor (>= 1)"},
+            "direction": {"type": "string", "enum": ["forward", "reverse"], "default": "forward"},
+        },
+        "required": ["value"],
+    }
+    conn.execute(
+        """
+        UPDATE tools
+        SET name = ?, short_desc = ?, formula = ?, iso_standard = ?, input_schema_json = ?, example_json = ?
+        WHERE tool_id = 'bridge:radiation_equivalent_energy'
+        """,
+        (
+            rad_eq_cfg["title"],
+            rad_eq_cfg["description"],
+            "D = H / w_R",
+            "ICRP Publication 103, ISO 80000-10:2019",
+            json.dumps(rad_eq_schema, separators=(",", ":"), ensure_ascii=False),
+            json.dumps({"value": 0.005, "preset": "alpha_heavy_ions"}, separators=(",", ":"), ensure_ascii=False),
+        ),
+    )
+
+    # Fix surface_tension_capillary_pressure: Young-Laplace with explicit contact_angle_deg
+    cap_row = conn.execute(
+        "SELECT config_json, input_schema_json FROM bridges b JOIN tools t ON t.tool_id = 'bridge:' || b.bridge_id WHERE b.bridge_id = 'surface_tension_capillary_pressure'"
+    ).fetchone()
+    if cap_row is not None:
+        cap_cfg = json.loads(cap_row[0])
+        cap_cfg["governing_law_forward"] = "ΔP = 2γ cos(θ) / r"
+        cap_cfg["governing_law_reverse"] = "ΔP = 2γ cos(θ) / r"
+        cap_cfg["description"] = (
+            "Calculate Young-Laplace capillary meniscus pressure ΔP = 2γ cos(θ) / r across microfluidic pores, "
+            "capillary tubes, and spherical droplets (θ = 0° for spherical droplet or complete wetting)."
+        )
+        conn.execute(
+            "UPDATE bridges SET config_json = ? WHERE bridge_id = 'surface_tension_capillary_pressure'",
+            (json.dumps(cap_cfg, separators=(",", ":"), ensure_ascii=False),),
+        )
+        cap_schema = json.loads(cap_row[1])
+        cap_props = cap_schema.setdefault("properties", {})
+        cap_props["contact_angle_deg"] = {
+            "type": "number",
+            "default": 0.0,
+            "minimum": 0.0,
+            "maximum": 180.0,
+            "description": "Liquid-solid contact angle theta in degrees (0-180; 0 for spherical droplet or complete wetting).",
+        }
+        conn.execute(
+            "UPDATE tools SET short_desc = ?, formula = ?, input_schema_json = ?, example_json = ? WHERE tool_id = 'bridge:surface_tension_capillary_pressure'",
+            (
+                cap_cfg["description"],
+                "ΔP = 2γ cos(θ) / r",
+                json.dumps(cap_schema, separators=(",", ":"), ensure_ascii=False),
+                json.dumps({"value": 0.0728, "preset": "tube_05mm", "contact_angle_deg": 0.0}, separators=(",", ":"), ensure_ascii=False),
+            ),
+        )
+
+    # Realistic examples for bridges (replacing generic value=10)
+    _BRIDGE_REALISTIC_VALUES: dict[str, float] = {
+        "acceleration_angular_torque": 25.0,
+        "acceleration_inertial_force": 9.81,
+        "angle_arc_length": 45.0,
+        "area_hydraulic_force": 0.005,
+        "capacitance_stored_charge": 1e-4,
+        "charge_discharge_current": 3600.0,
+        "concentration_molar_to_mass": 0.5,
+        "concentration_solution_solute_mass": 15.0,
+        "conductance_ohms_law": 0.05,
+        "conductivity_conductor_conductance": 5.96e7,
+        "current_power_transfer": 12.5,
+        "data_storage_transfer_time": 1000.0,
+        "data_transfer_volume_duration": 100.0,
+        "density_material_mass": 7850.0,
+        "electric_field_displacement": 1000.0,
+        "electric_potential_power": 230.0,
+        "energy_power_duration": 3600000.0,
+        "flow_mass_to_volumetric": 2.5,
+        "flow_molar_mass_rate": 0.1,
+        "flow_volumetric_to_mass": 0.01,
+        "force_gravitational_mass": 980.665,
+        "frequency_electromagnetic_wavelength": 2.4e9,
+        "fuel_consumption_trip_volume": 7.5,
+        "fuel_economy_trip_volume": 30.0,
+        "fuel_efficiency_mass_combustion": 44.0,
+        "fuel_efficiency_volume_combustion": 34.2,
+        "heat_density_surface_energy": 5000.0,
+        "heat_flux_density_total_power": 1200.0,
+        "heat_transfer_coefficient_cooling": 25.0,
+        "illumination_luminous_flux": 500.0,
+        "image_resolution_linear_pixels": 300.0,
+        "inductance_flux_linkage": 0.01,
+        "length_travel_time": 1000.0,
+        "linear_charge_total": 1e-6,
+        "linear_current_total": 50.0,
+        "luminance_emitted_intensity": 250.0,
+        "luminous_intensity_flux": 100.0,
+        "magnetic_field_strength_core": 800.0,
+        "magnetic_flux_core_density": 0.015,
+        "magnetic_flux_density_area": 1.2,
+        "magnetic_permeability_induction": 1.256e-3,
+        "magnetomotive_force_field": 500.0,
+        "mass_flux_density_total": 2.0,
+        "moisture_vapor_diffusion_flux": 1.5e-6,
+        "moment_of_force_power": 150.0,
+        "moment_of_inertia_torque": 0.5,
+        "permeability_darcy_flow": 1e-12,
+        "power_energy_duration": 1500.0,
+        "pressure_gradient_pipeline_drop": 250.0,
+        "pressure_hydraulic_force": 15000000.0,
+        "radiation_absorbed_energy": 0.05,
+        "radiation_activity_decays": 37000.0,
+        "radiation_equivalent_energy": 0.005,
+        "radiation_exposure_charge": 0.000258,
+        "resistance_ohms_law": 100.0,
+        "resistivity_conductor_resistance": 1.68e-8,
+        "sound_intensity_power": 0.001,
+        "specific_fuel_consumption_engine": 0.22,
+        "specific_heat_capacity_sensible": 4184.0,
+        "specific_volume_bulk": 0.001,
+        "speed_travel_time": 25.0,
+        "surface_charge_total": 1e-5,
+        "surface_current_total": 15.0,
+        "surface_tension_capillary_pressure": 0.0728,
+        "temperature_interval_expansion": 50.0,
+        "temperature_thermal_expansion": 80.0,
+        "thermal_conductivity_heat_flux": 45.0,
+        "thermal_expansion_elongation": 1.2e-5,
+        "thermal_resistance_heat_flow": 0.5,
+        "time_travel_distance": 60.0,
+        "torque_rotational_power": 80.0,
+        "typography_points_to_pixels": 12.0,
+        "velocity_angular_power": 157.08,
+        "viscosity_dynamic_to_kinematic": 0.001,
+        "viscosity_kinematic_to_dynamic": 1e-6,
+        "volume_charge_total": 1e-4,
+        "volume_dry_material_mass": 5.0,
+        "volume_lumber_material_mass": 100.0,
+        "volume_material_mass": 2.0,
+        "weight_material_volume": 78.5,
+    }
+    for bid, real_val in _BRIDGE_REALISTIC_VALUES.items():
+        b_row = conn.execute("SELECT example_json FROM tools WHERE tool_id = ?", (f"bridge:{bid}",)).fetchone()
+        if b_row is not None:
+            ex_obj = json.loads(b_row[0])
+            ex_obj["value"] = real_val
+            conn.execute(
+                "UPDATE tools SET example_json = ? WHERE tool_id = ?",
+                (json.dumps(ex_obj, separators=(",", ":"), ensure_ascii=False), f"bridge:{bid}"),
+            )
+
+    # Clean calculator descriptions & add missing formula / iso_standard references
+    _CALC_META_UPDATES: dict[str, tuple[str, str, str]] = {
+        "area-calculator": ("Calculate area and perimeter for rectangle, square, circle, triangle, trapezoid, ellipse, sector, parallelogram, and rhombus.", "A_rect = L*W; A_circle = pi*r^2; A_tri = 0.5*b*h", "ISO 80000-3"),
+        "volume-calculator": ("Calculate volume and surface area for cube, box, cylinder, cone, sphere, pyramid, ellipsoid, and torus.", "V_box = L*W*H; V_cyl = pi*r^2*h; V_sph = (4/3)*pi*r^3", "ISO 80000-3"),
+        "btu-calculator": ("Estimate room cooling/heating capacity in BTU/hr, refrigeration tons, and kW from floor area and ceiling height.", "Q_btu = 20 * A_sqft * (H_ft / 8)", "ASHRAE Cooling Load Rule of Thumb"),
+        "concrete-calculator": ("Calculate concrete slab volume (m³, yd³) and estimated 25 kg bag count from length, width, and depth.", "V = L * W * D; bags = ceil(V * 2400 / 25)", "ASTM C94 / EN 206"),
+        "metal-weight-calculator": ("Calculate metal mass (kg, lb) from alloy density and dimensions or direct volume.", "m = rho * V", "ISO 80000-4 / ASTM"),
+        "paint-calculator": ("Calculate paint volume (liters, US gallons) from surface area, number of coats, and spread rate.", "V = (A * coats) / coverage", "ISO 80000-3"),
+        "roof-pitch-calculator": ("Compute roof pitch (X:12), roof angle (degrees), and grade percentage from rise and run.", "pitch = 12*(rise/run); angle = atan2(rise, run)", "ISO 80000-3"),
+        "stair-stringer-calculator": ("Calculate step count, actual riser height, total run, and stringer hypotenuse from total rise, target riser, and tread depth.", "steps = round(H/r_target); L = hypot(H, (steps-1)*tread)", "IBC / ISO 80000-3"),
+        "tile-calculator": ("Calculate required tile count including cutting waste percentage from area and tile dimensions.", "N = ceil((A / A_tile) * (1 + waste/100))", "ISO 80000-3"),
+        "time-duration-calculator": ("Calculate directed elapsed duration (HH:MM:SS and decimal hours) between start and end times, supporting overnight midnight crossings.", "dt = (t_end - t_start) mod 86400", "ISO 8601 / ISO 80000-3"),
+        "cron-expression-calculator": ("Validate 5-field POSIX cron schedules (and @daily/@hourly macros), summarize cadence, and compute upcoming UTC run timestamps.", "5-field cron (min hour dom month dow)", "POSIX.1 / Vixie Cron"),
+        "password-entropy-calculator": ("Compute theoretical uniform random character-pool bit bound and structural character-class statistics (not a password-strength estimator).", "H_pool = L * log2(N_pool)", "Combinatorial Information Bound"),
+        "three-phase-power-calculator": ("Calculate balanced three-phase apparent (VA/kVA), active (W/kW), and reactive (VAR/kVAR) power with power-factor bounds.", "S = sqrt(3)*V*I; P = S*PF; Q = +/- S*sqrt(1-PF^2)", "IEC 60050 / IEEE 1459"),
+        "voltage-drop-calculator": ("Calculate single-phase and three-phase conductor voltage drop (V and %) with NEC 3% branch and 5% feeder diagnostics.", "dV = k * I * (rho * L / A)", "NEC / IEC 60364"),
+        "wire-gauge-calculator": ("Compute ASTM B258 AWG diameter, area, and copper resistance, or size minimum AWG from current, length, voltage, and drop limit.", "d_n = 0.127 * 92^((36-n)/39) mm", "ASTM B258 / NEC"),
+        "motor-fla-calculator": ("Calculate single-phase or three-phase motor Full Load Amps (FLA) from shaft power, voltage, efficiency, and power factor.", "I = P / (k * V * eta * PF)", "NEMA MG 1 / IEC 60034"),
+        "vfd-frequency-rpm-calculator": ("Calculate synchronous RPM and slip-adjusted shaft RPM from VFD frequency and motor pole count.", "N_sync = 120*f/p; N_actual = N_sync*(1 - s)", "IEC 60034"),
+        "fiber-loss-budget-calculator": ("Calculate optical fiber link attenuation budget (dB) from cable length, attenuation, connectors, splices, and margin.", "Loss = L*alpha + 0.5*N_conn + 0.1*N_spl + margin", "TIA-568 / ITU-T G.652"),
+        "ups-battery-runtime-calculator": ("Estimate UPS battery backup duration (hours, minutes) from capacity, voltage, count, efficiency, depth of discharge, and load.", "t = (Ah * V * N * eta * DoD) / W", "IEEE 485"),
+        "hydraulic-cylinder-force-calculator": ("Calculate hydraulic cylinder extend and retract forces (N) from pressure, bore diameter, and rod diameter.", "F_ext = P*pi*D^2/4; F_ret = P*pi*(D^2-d^2)/4", "ISO 3320 / ISO 80000-4"),
+        "4-20ma-scaling-calculator": ("Convert between 4-20 mA loop current, percentage span, engineering units (LRV-URV), and PLC raw counts with NAMUR NE43 diagnostics.", "pct = (I - 4)/16; PV = LRV + pct*(URV - LRV)", "NAMUR NE43 / IEC 60381-1"),
+        "error-propagation-calculator": ("Propagate standard uncertainties via GUM (JCGM 100:2008) first-order Taylor quadrature with optional correlation or multi-variable expressions.", "u(f)^2 = sum((df/dx_i * u_i)^2) + 2*rho*(df/da)*(df/db)*u_a*u_b", "JCGM 100:2008 (GUM)"),
+        "reynolds-number-calculator": ("Calculate pipe Reynolds number Re = rho*v*D/mu and classify laminar, transitional, or turbulent flow regime.", "Re = rho * v * D / mu", "ISO 80000-4"),
+        "ohms-law-calculator": ("Solve Ohm's Law and Joule power relations (V = I*R, P = V*I) from any two known electrical quantities.", "V = I*R; P = V*I = I^2*R = V^2/R", "ISO 80000-6"),
+        "rc-circuit-calculator": ("Calculate RC circuit time constant tau = R*C and -3 dB cutoff frequency fc = 1/(2*pi*R*C).", "tau = R*C; fc = 1/(2*pi*R*C)", "IEC 60027"),
+        "rlc-resonance-calculator": ("Calculate series RLC resonant frequency f0, quality factor Q, and -3 dB bandwidth.", "f0 = 1/(2*pi*sqrt(L*C)); Q = (1/R)*sqrt(L/C)", "IEC 60027"),
+        "ideal-gas-law-calculator": ("Solve Ideal Gas Law PV = nRT for any missing state variable using CODATA 2022 molar gas constant R.", "P * V = n * R * T", "ISO 80000-5 / CODATA 2022"),
+        "beam-deflection-calculator": ("Calculate maximum elastic beam deflection for simply-supported center-load or cantilever end-load beams with L/360 serviceability check.", "d_max = F*L^3 / (k*E*I)", "Euler-Bernoulli / AISC 360"),
+        "matrix-calculator": ("Compute matrix determinant, transpose, trace, addition, subtraction, multiplication, inverse, and rank.", "det(A), A^T, tr(A), A*B, A^-1, rank(A)", "Linear Algebra"),
+        "root-finding-calculator": ("Find roots of f(x) = 0 using Bisection, Newton-Raphson, or Secant method.", "f(x) = 0", "Numerical Analysis"),
+        "numerical-integration-calculator": ("Approximate definite integrals of f(x) over [a, b] using Composite Simpson's 1/3 Rule or Trapezoidal Rule.", "int_a^b f(x) dx", "Numerical Analysis"),
+    }
+    for tid, (s_desc, form, iso_s) in _CALC_META_UPDATES.items():
+        conn.execute(
+            "UPDATE tools SET short_desc = ?, formula = ?, iso_standard = ? WHERE tool_id = ?",
+            (s_desc, form, iso_s, tid),
+        )
+    # Strip "Free online " web prefix from any remaining calculators and ensure non-null formula/iso_standard
+    rem_calcs = conn.execute("SELECT tool_id, short_desc, formula, iso_standard FROM tools WHERE tool_type = 'calculator'").fetchall()
+    for tid, s_desc, form, iso_s in rem_calcs:
+        clean_desc = str(s_desc)
+        if clean_desc.startswith("Free online "):
+            clean_desc = clean_desc[len("Free online "):].strip()
+            clean_desc = clean_desc[0].upper() + clean_desc[1:] if clean_desc else clean_desc
+        new_form = form or "Deterministic algebraic / numerical evaluation"
+        new_iso = iso_s or "Domain Reference Standard"
+        if clean_desc != s_desc or new_form != form or new_iso != iso_s:
+            conn.execute(
+                "UPDATE tools SET short_desc = ?, formula = ?, iso_standard = ? WHERE tool_id = ?",
+                (clean_desc, new_form, new_iso, tid),
+            )
+    # Ensure utilities have compact non-null formula/iso_standard metadata
+    conn.execute(
+        "UPDATE tools SET formula = COALESCE(formula, 'Transform'), iso_standard = COALESCE(iso_standard, 'RFC / NIST') WHERE tool_type = 'utility'"
+    )
 
     util_rows = conn.execute(
         "SELECT tool_id, category_slug, requires_network FROM tools WHERE tool_type = 'utility'"

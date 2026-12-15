@@ -453,6 +453,10 @@ def _calc_darcy_weisbach_drop(params: dict[str, Any]) -> dict[str, Any]:
 
 def _lookup_fluid_properties(params: dict[str, Any]) -> dict[str, Any]:
     fluid = str(params.get("fluid", "water")).strip().lower()
+    backend_pref = str(params.get("backend", "auto")).strip().lower()
+    if backend_pref not in ("auto", "coolprop", "table"):
+        raise ToolError(f"Unsupported backend {backend_pref!r}; expected 'auto', 'coolprop', or 'table'.")
+
     if params.get("temperature_k") is not None:
         t_k = float(params["temperature_k"])
     elif params.get("temperature_c") is not None:
@@ -460,30 +464,40 @@ def _lookup_fluid_properties(params: dict[str, Any]) -> dict[str, Any]:
     else:
         t_k = 293.15
     p_pa = float(params.get("pressure_pa", 101325.0))
+    if not math.isfinite(t_k) or t_k <= 0.0:
+        raise ToolError("Temperature must be finite and > 0 K.")
+    if not math.isfinite(p_pa) or p_pa <= 0.0:
+        raise ToolError("pressure_pa must be finite and > 0 Pa.")
 
-    # Optional CoolProp delegation when [thermo] extra is installed
-    try:
-        from CoolProp.CoolProp import PropsSI  # type: ignore[import-not-found]
+    # Optional CoolProp delegation when [thermo] extra is installed (and not forced to 'table')
+    if backend_pref in ("auto", "coolprop"):
+        try:
+            from CoolProp.CoolProp import PropsSI  # type: ignore[import-not-found]
 
-        cp_fluid = "Water" if fluid in ("water", "steam") else ("Air" if fluid in ("air", "dry_air") else str(params["fluid"]))
-        rho = float(PropsSI("D", "T", t_k, "P", p_pa, cp_fluid))
-        cp = float(PropsSI("C", "T", t_k, "P", p_pa, cp_fluid))
-        mu = float(PropsSI("V", "T", t_k, "P", p_pa, cp_fluid))
-        k_th = float(PropsSI("L", "T", t_k, "P", p_pa, cp_fluid))
-        return {
-            "fluid": cp_fluid,
-            "backend": "CoolProp",
-            "temperature_k": t_k,
-            "temperature_c": round(t_k - 273.15, 4),
-            "pressure_pa": p_pa,
-            "density_kg_m3": rho,
-            "cp_j_kg_k": cp,
-            "viscosity_pa_s": mu,
-            "thermal_conductivity_w_m_k": k_th,
-            "citation": {"standard": "CoolProp / Helmholtz EOS", "canonical_url": "https://www.toolbox24.org/calculators"},
-        }
-    except (ImportError, ValueError, RuntimeError):
-        pass  # Fall back to built-in pure-Python IAPWS-IF97 / NIST tables
+            cp_fluid = "Water" if fluid in ("water", "steam", "h2o") else ("Air" if fluid in ("air", "dry_air") else str(params["fluid"]))
+            rho = float(PropsSI("D", "T", t_k, "P", p_pa, cp_fluid))
+            cp = float(PropsSI("C", "T", t_k, "P", p_pa, cp_fluid))
+            mu = float(PropsSI("V", "T", t_k, "P", p_pa, cp_fluid))
+            k_th = float(PropsSI("L", "T", t_k, "P", p_pa, cp_fluid))
+            return {
+                "fluid": cp_fluid,
+                "backend": "coolprop_helmholtz_eos",
+                "is_interpolated": False,
+                "temperature_k": t_k,
+                "temperature_c": round(t_k - 273.15, 4),
+                "pressure_pa": p_pa,
+                "density_kg_m3": rho,
+                "cp_j_kg_k": cp,
+                "viscosity_pa_s": mu,
+                "thermal_conductivity_w_m_k": k_th,
+                "citation": {"standard": "CoolProp / Helmholtz EOS (IAPWS-95)", "canonical_url": "https://www.toolbox24.org/calculators"},
+            }
+        except ImportError as exc:
+            if backend_pref == "coolprop":
+                raise ToolError("CoolProp backend requested but CoolProp is not installed (`pip install 'toolbox24-mcp[thermo]'`).") from exc
+        except (ValueError, RuntimeError) as exc:
+            if backend_pref == "coolprop":
+                raise ToolError(f"CoolProp evaluation failed: {exc}") from exc
 
     if fluid in ("water", "steam", "h2o"):
         p_sat = iapws_if97_psat_pa(t_k)
@@ -493,12 +507,26 @@ def _lookup_fluid_properties(params: dict[str, Any]) -> dict[str, Any]:
         h_g = _log_or_linear_interp(_WATER_SAT_TABLE, t_k, 4, log_space=False)
         mu_f = _log_or_linear_interp(_WATER_SAT_TABLE, t_k, 5, log_space=True)
         k_f = _log_or_linear_interp(_WATER_SAT_TABLE, t_k, 6, log_space=False)
-        phase = "saturated_or_boiling" if abs(p_pa - p_sat) / max(p_sat, 1.0) < 0.02 else ("compressed_liquid" if p_pa > p_sat else "superheated_vapor")
+        rel_p_diff = abs(p_pa - p_sat) / max(p_sat, 1.0)
+        phase = "saturated_or_boiling" if rel_p_diff < 0.02 else ("compressed_liquid" if p_pa > p_sat else "superheated_vapor")
+        warnings: list[str] = []
+        recs: list[str] = [f"At P={p_pa:.0f} Pa and T={t_k - 273.15:.2f} °C, Psat={p_sat:.1f} Pa ({phase})."]
+        if phase != "saturated_or_boiling":
+            warnings.append(
+                f"Requested pressure ({p_pa:.0f} Pa) is away from saturation ({p_sat:.1f} Pa); "
+                "pure-Python table backend returns saturation-line values only without pressure-dependent EOS."
+            )
+            recs.append("Install optional `pip install 'toolbox24-mcp[thermo]'` for full single-phase compressed/superheated properties.")
         return {
             "fluid": "water",
-            "backend": "iapws_if97_pure_python",
+            "backend": "iapws_if97_region4_plus_saturated_table",
+            "psat_method": "iapws_if97_region4_closed_form",
+            "property_method": "log_linear_table_interpolation_saturation_only",
+            "is_interpolated": True,
+            "table_anchor_count": len(_WATER_SAT_TABLE),
             "temperature_k": round(t_k, 4),
             "temperature_c": round(t_k - 273.15, 4),
+            "pressure_pa": p_pa,
             "saturation_pressure_pa": round(p_sat, 2),
             "saturation_pressure_kpa": round(p_sat / 1000.0, 5),
             "saturated_liquid_density_kg_m3": round(rho_f, 3),
@@ -509,15 +537,13 @@ def _lookup_fluid_properties(params: dict[str, Any]) -> dict[str, Any]:
             "liquid_viscosity_pa_s": float(f"{mu_f:.4e}"),
             "liquid_thermal_conductivity_w_m_k": round(k_f, 4),
             "diagnostics": {
-                "status": "OK",
+                "status": "WARN" if warnings else "OK",
                 "regime": phase,
                 "physical_bounds_ok": True,
-                "warnings": [],
-                "recommendations": [
-                    f"At P={p_pa:.0f} Pa and T={t_k - 273.15:.2f} °C, Psat={p_sat:.1f} Pa ({phase})."
-                ],
+                "warnings": warnings,
+                "recommendations": recs,
             },
-            "citation": {"standard": "IAPWS-IF97 Region 4", "canonical_url": "https://www.toolbox24.org/calculators"},
+            "citation": {"standard": "IAPWS-IF97 Region 4 (Psat) + NIST/IAPWS Saturated Table", "canonical_url": "https://www.toolbox24.org/calculators"},
         }
 
     if fluid in ("air", "dry_air"):
@@ -531,7 +557,10 @@ def _lookup_fluid_properties(params: dict[str, Any]) -> dict[str, Any]:
         pr = _log_or_linear_interp(_DRY_AIR_TABLE, t_k, 5, log_space=False)
         return {
             "fluid": "dry_air",
-            "backend": "nist_table_pure_python",
+            "backend": "nist_table_ideal_gas_scaled",
+            "property_method": "log_linear_table_interpolation_1atm_ideal_gas_density",
+            "is_interpolated": True,
+            "table_anchor_count": len(_DRY_AIR_TABLE),
             "temperature_k": round(t_k, 4),
             "temperature_c": round(t_k - 273.15, 4),
             "pressure_pa": p_pa,
@@ -540,7 +569,7 @@ def _lookup_fluid_properties(params: dict[str, Any]) -> dict[str, Any]:
             "viscosity_pa_s": float(f"{mu:.4e}"),
             "thermal_conductivity_w_m_k": round(k_th, 5),
             "prandtl_number": round(pr, 4),
-            "citation": {"standard": "NIST Dry Air Reference", "canonical_url": "https://www.toolbox24.org/calculators"},
+            "citation": {"standard": "NIST Dry Air Reference Table", "canonical_url": "https://www.toolbox24.org/calculators"},
         }
 
     raise ToolError(
@@ -717,29 +746,104 @@ def _lookup_codata_iaea(params: dict[str, Any]) -> dict[str, Any]:
     raise ToolError(f"Unsupported kind {kind!r}; expected 'constant' or 'nuclide'.")
 
 
+_DATASET_VERSIONS: dict[str, dict[str, str]] = {
+    "pipe_schedules": {
+        "dataset_version": "2022.1",
+        "edition": "ASME B36.10M-2022 / B36.19M-2022",
+        "source_authority": "ASME",
+        "valid_range": "NPS 1/8 to NPS 24 (Schedules 10S, 40, 80, 160)",
+    },
+    "iapws_steam": {
+        "dataset_version": "1997-R4.1",
+        "edition": "IAPWS-IF97 Region 4 (2007 rev.)",
+        "source_authority": "IAPWS",
+        "valid_range": "273.15 K to 647.096 K (saturation line)",
+    },
+    "dry_air": {
+        "dataset_version": "2023.1",
+        "edition": "NIST Chemistry WebBook / Lemmon et al. (2000)",
+        "source_authority": "NIST",
+        "valid_range": "100 K to 1500 K at 101325 Pa",
+    },
+    "awg_wire": {
+        "dataset_version": "2018.1",
+        "edition": "ASTM B258-18 / NEC Table 310.16",
+        "source_authority": "ASTM / NFPA",
+        "valid_range": "4/0 AWG (-3) to 40 AWG; ampacity guidelines 14 AWG to 4/0 AWG",
+    },
+    "sellmeier_optics": {
+        "dataset_version": "2024.1",
+        "edition": "SCHOTT / Malitson / RefractiveIndex.INFO",
+        "source_authority": "ISO 12123 / Optical Glass Catalogs",
+        "valid_range": "Material-specific transmission bands (0.20 um to 18.2 um)",
+    },
+    "codata_2022": {
+        "dataset_version": "2022.0",
+        "edition": "CODATA 2022 Recommended Values (May 2024)",
+        "source_authority": "CODATA / NIST",
+        "valid_range": "Exact SI defining constants + recommended uncertainties",
+    },
+    "iaea_nuclides": {
+        "dataset_version": "2024.1",
+        "edition": "IAEA LiveChart of Nuclides / ENSDF",
+        "source_authority": "IAEA Nuclear Data Section",
+        "valid_range": "15 common medical, industrial, and calibration radionuclides",
+    },
+}
+
+
+def _dataset_sha256(payload: Any) -> str:
+    import hashlib
+    import json
+
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def get_reference_dataset(dataset: str) -> dict[str, Any]:
-    """Return a full curated dataset dictionary for MCP Resource toolbox24://reference/{dataset}."""
+    """Return a full curated, versioned dataset dictionary for MCP Resource toolbox24://reference/{dataset}."""
     key = dataset.strip().lower().replace("-", "_")
+    if key == "index":
+        return {
+            "datasets": {
+                k: {**meta, "resource_uri": f"toolbox24://reference/{k}"}
+                for k, meta in _DATASET_VERSIONS.items()
+            }
+        }
     if key == "pipe_schedules":
-        return {"dataset": "pipe_schedules", "standard": "ASME B36.10M / B36.19M", "data": _PIPE_SCHEDULES}
+        return {"dataset": "pipe_schedules", "standard": "ASME B36.10M / B36.19M", **_DATASET_VERSIONS["pipe_schedules"], "sha256": _dataset_sha256(_PIPE_SCHEDULES), "data": _PIPE_SCHEDULES}
     if key == "iapws_steam":
+        rows = [list(r) for r in _WATER_SAT_TABLE]
         return {
             "dataset": "iapws_steam",
             "standard": "IAPWS-IF97 Region 4",
+            **_DATASET_VERSIONS["iapws_steam"],
+            "sha256": _dataset_sha256(rows),
             "columns": ["T_K", "rho_f_kg_m3", "rho_g_kg_m3", "h_f_kj_kg", "h_g_kj_kg", "mu_f_pa_s", "k_f_w_mk"],
-            "rows": [list(r) for r in _WATER_SAT_TABLE],
+            "rows": rows,
+        }
+    if key == "dry_air":
+        rows = [list(r) for r in _DRY_AIR_TABLE]
+        return {
+            "dataset": "dry_air",
+            "standard": "NIST Dry Air Reference",
+            **_DATASET_VERSIONS["dry_air"],
+            "sha256": _dataset_sha256(rows),
+            "columns": ["T_K", "rho_kg_m3", "cp_kj_kgk", "mu_pa_s", "k_w_mk", "Pr"],
+            "rows": rows,
         }
     if key == "awg_wire":
-        return {"dataset": "awg_wire", "standard": "ASTM B258 + 60/75/90C engineering guidelines", "copper_guidelines_a": _AWG_AMPACITY_CU_GUIDELINE}
+        return {"dataset": "awg_wire", "standard": "ASTM B258 + 60/75/90C engineering guidelines", **_DATASET_VERSIONS["awg_wire"], "sha256": _dataset_sha256(_AWG_AMPACITY_CU_GUIDELINE), "copper_guidelines_a": _AWG_AMPACITY_CU_GUIDELINE}
     if key == "sellmeier_optics":
-        return {"dataset": "sellmeier_optics", "standard": "RefractiveIndex.INFO", "materials": list(_SELLMEIER_MATERIALS.keys())}
+        mats = list(_SELLMEIER_MATERIALS.keys())
+        return {"dataset": "sellmeier_optics", "standard": "RefractiveIndex.INFO", **_DATASET_VERSIONS["sellmeier_optics"], "sha256": _dataset_sha256(mats), "materials": mats}
     if key == "codata_2022":
-        return {"dataset": "codata_2022", "standard": "CODATA 2022", "constants": _CODATA_2022}
+        return {"dataset": "codata_2022", "standard": "CODATA 2022", **_DATASET_VERSIONS["codata_2022"], "sha256": _dataset_sha256(_CODATA_2022), "constants": _CODATA_2022}
     if key == "iaea_nuclides":
-        return {"dataset": "iaea_nuclides", "standard": "IAEA LiveChart", "nuclides": _IAEA_NUCLIDES}
+        return {"dataset": "iaea_nuclides", "standard": "IAEA LiveChart", **_DATASET_VERSIONS["iaea_nuclides"], "sha256": _dataset_sha256(_IAEA_NUCLIDES), "nuclides": _IAEA_NUCLIDES}
     return {
         "error": f"Unknown reference dataset {dataset!r}.",
-        "available": ["pipe_schedules", "iapws_steam", "awg_wire", "sellmeier_optics", "codata_2022", "iaea_nuclides"],
+        "available": ["index", "pipe_schedules", "iapws_steam", "dry_air", "awg_wire", "sellmeier_optics", "codata_2022", "iaea_nuclides"],
     }
 
 

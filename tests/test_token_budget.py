@@ -36,7 +36,7 @@ async def _measure_tools_list_payload(server: Any) -> tuple[str, int, int, int, 
 
 
 def _assert_strict_schemas(by_name: dict[str, Any]) -> None:
-    assert len(by_name) == 7
+    assert len(by_name) == 8
     for name, tool in by_name.items():
         assert tool.input_schema is not None, f"{name} missing inputSchema"
         assert tool.output_schema is not None, f"{name} missing outputSchema"

@@ -81,6 +81,7 @@ async def test_seven_tools_registered_with_annotations_and_compact_schema(tmp_pa
             "get_tool_schema",
             "execute_tool",
             "manage_categories",
+            "smart_solve",
         }
         assert set(by_name.keys()) == expected_names
 
@@ -91,6 +92,7 @@ async def test_seven_tools_registered_with_annotations_and_compact_schema(tmp_pa
             "search_tools",
             "get_tool_schema",
             "execute_tool",
+            "smart_solve",
         ):
             ann = by_name[read_name].annotations
             assert ann is not None
@@ -134,7 +136,7 @@ async def test_convert_units_and_error_handling(tmp_path, monkeypatch):
         assert parsed["value_exact"] == "3.6"
         assert parsed["category"] == "energy"
         assert parsed["is_active_route"] is True
-        assert parsed["citation"]["standard"] == "ISO 80000"
+        assert "ISO 80000" in parsed["citation"]["standard"]
         assert parsed["citation"]["nist_reference"] == "NIST SP 811"
         assert parsed["citation"]["codata_version"] == "2022"
         assert parsed["citation"]["canonical_url"].startswith("https://www.toolbox24.org/")
@@ -321,7 +323,7 @@ def test_http_stateless_header_scoping_and_immutable_tool_manager(tmp_path, monk
             assert init_msg["result"]["serverInfo"]["name"] == "toolbox24"
 
             list_msg = _mcp_post(client, "tools/list", {}, req_id=2)
-            assert len(list_msg["result"]["tools"]) == 7
+            assert len(list_msg["result"]["tools"]) == 8
 
             # Caller A scoped to temperature
             call_a = _mcp_post(

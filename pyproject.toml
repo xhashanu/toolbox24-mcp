@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "toolbox24-mcp"
-version = "0.4.22"
+version = "0.5.1"
 description = "ISO 80000 & NIST SP 811 scientific unit converter, engineering bridges, and metrology MCP server"
 readme = "README.md"
 license = { text = "MIT" }

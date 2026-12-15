@@ -312,16 +312,53 @@ def _calc_age(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _calc_time_duration(params: dict[str, Any]) -> dict[str, Any]:
-    def _to_sec(h: float, m: float, s: float) -> float:
-        return h * 3600.0 + m * 60.0 + s
+    sh = _f(params, "start_hours", 0.0)
+    sm = _f(params, "start_minutes", 0.0)
+    ss = _f(params, "start_seconds", 0.0)
+    eh = _f(params, "end_hours", 1.0)
+    em = _f(params, "end_minutes", 30.0)
+    es = _f(params, "end_seconds", 0.0)
+    allow_overnight = bool(params.get("allow_overnight", True))
 
-    s1 = _to_sec(_f(params, "start_hours", 0.0), _f(params, "start_minutes", 0.0), _f(params, "start_seconds", 0.0))
-    s2 = _to_sec(_f(params, "end_hours", 1.0), _f(params, "end_minutes", 30.0), _f(params, "end_seconds", 0.0))
-    diff = abs(s2 - s1)
-    h = int(diff // 3600)
-    m = int((diff % 3600) // 60)
-    s = round(diff % 60, 4)
-    return {"hours": h, "minutes": m, "seconds": s, "total_seconds": diff, "formatted": f"{h:02d}:{m:02d}:{int(s):02d}"}
+    for name, val in (("start_hours", sh), ("end_hours", eh)):
+        if not (0.0 <= val <= 24.0):
+            raise ToolError(f"{name} must be in [0, 24] for time-of-day calculation.")
+    for name, val in (("start_minutes", sm), ("end_minutes", em), ("start_seconds", ss), ("end_seconds", es)):
+        if not (0.0 <= val < 60.0):
+            raise ToolError(f"{name} must be in [0, 60).")
+
+    s1 = sh * 3600.0 + sm * 60.0 + ss
+    s2 = eh * 3600.0 + em * 60.0 + es
+    crossed_midnight = False
+    if s2 < s1:
+        if not allow_overnight:
+            raise ToolError("End time is earlier than start time with allow_overnight=false.")
+        diff = (86400.0 - s1) + s2
+        crossed_midnight = True
+    else:
+        diff = s2 - s1
+
+    total_int = round(diff)
+    h = int(total_int // 3600) if abs(diff - total_int) < 1e-6 else int(diff // 3600)
+    rem = diff - h * 3600
+    m = int(rem // 60)
+    s = round(rem - m * 60, 4)
+    if s >= 60.0:
+        s = 0.0
+        m += 1
+        if m >= 60:
+            m = 0
+            h += 1
+
+    return {
+        "hours": h,
+        "minutes": m,
+        "seconds": s,
+        "total_seconds": round(diff, 4),
+        "decimal_hours": round(diff / 3600.0, 6),
+        "crossed_midnight": crossed_midnight,
+        "formatted": f"{h:02d}:{m:02d}:{round(s) if abs(s - round(s)) < 1e-6 else int(s):02d}",
+    }
 
 
 def _calc_discount(params: dict[str, Any]) -> dict[str, Any]:

@@ -118,6 +118,8 @@ def execute_bridge(
         raise ToolError("Missing required parameter 'value' (or 'amount' / 'input').")
 
     raw_num = float(parse_number(raw_value))
+    if not math.isfinite(raw_num):
+        raise ToolError("Input parameter 'value' must be a finite number.")
     input_unit = params.get("input_unit")
     if input_unit is not None:
         input_unit = str(input_unit).strip() or None
@@ -133,10 +135,16 @@ def execute_bridge(
     custom_value = params.get("custom_value")
     if custom_value is not None:
         preset_val = float(parse_number(custom_value))
+        if not math.isfinite(preset_val):
+            raise ToolError("Input parameter 'custom_value' must be a finite number.")
         preset_key = "custom"
         preset_item = presets.get("custom", {})
         preset_label = str(preset_item.get("label") or "Custom Parameter")
     else:
+        if preset_key == "custom":
+            raise ToolError(
+                f"Bridge '{resolved_bridge_id}' requires 'custom_value' ({cfg.get('preset_unit') or 'SI'}) when preset='custom'."
+            )
         if preset_key not in presets:
             raise ToolError(
                 f"Unknown preset {preset_key!r} for bridge '{resolved_bridge_id}'. "
@@ -156,6 +164,19 @@ def execute_bridge(
     constant_value = float(cfg.get("constant_value", 1.0))
     if constant_value == 0.0:
         constant_value = 1.0
+
+    # Young-Laplace capillary contact angle support (ΔP = 2 * γ * cos(θ) / r)
+    contact_angle_deg: float | None = None
+    cos_theta: float | None = None
+    if resolved_bridge_id == "surface_tension_capillary_pressure":
+        raw_theta = params.get("contact_angle_deg", 0.0)
+        contact_angle_deg = float(parse_number(raw_theta))
+        if not (0.0 <= contact_angle_deg <= 180.0):
+            raise ToolError("contact_angle_deg must be in [0, 180] degrees.")
+        cos_theta = math.cos(math.radians(contact_angle_deg))
+        if abs(cos_theta) < 1e-15:
+            cos_theta = 0.0
+        constant_value = constant_value * cos_theta
 
     # Execute governing equation in base units (100% parity with engineering_bridge.php)
     if direction == "reverse":
@@ -269,8 +290,30 @@ def execute_bridge(
         target_si=target_si,
         preset_val=preset_val,
     )
+    if contact_angle_deg is not None and cos_theta is not None:
+        if contact_angle_deg > 90.0:
+            diag["status"] = "WARN" if diag["status"] == "OK" else diag["status"]
+            diag["regime"] = "hydrophobic_capillary_depression"
+            diag["warnings"].append(
+                f"Contact angle ({contact_angle_deg:.1f}° > 90°) produces negative capillary pressure (capillary depression)."
+            )
+        elif contact_angle_deg == 90.0:
+            diag["status"] = "WARN" if diag["status"] == "OK" else diag["status"]
+            diag["regime"] = "neutral_wetting_zero_meniscus"
+            diag["warnings"].append("Contact angle = 90° yields zero net capillary meniscus pressure (cos 90° = 0).")
 
-    return {
+    tool_rec = idx.get_tool_record(f"bridge:{resolved_bridge_id}")
+    domain_std = str((tool_rec or {}).get("iso_standard") or cfg.get("iso_standard") or "ISO 80000")
+    citation: dict[str, str] = {
+        "standard": domain_std,
+        "canonical_url": f"https://www.toolbox24.org/{category_slug}",
+    }
+    if "NIST" in domain_std:
+        citation["nist_reference"] = "NIST SP 811"
+    if "CODATA" in domain_std:
+        citation["codata_version"] = "2022"
+
+    out_payload: dict[str, Any] = {
         "bridge_id": resolved_bridge_id,
         "category": category_slug,
         "title": str(cfg.get("title") or resolved_bridge_id),
@@ -290,11 +333,10 @@ def execute_bridge(
         "target_si": target_si,
         "derivation_steps": [step1, step2, step3, step4],
         "diagnostics": diag,
-        "citation": {
-            "standard": "ISO 80000",
-            "nist_reference": "NIST SP 811",
-            "codata_version": "2022",
-            "canonical_url": f"https://www.toolbox24.org/{category_slug}",
-        },
+        "citation": citation,
         "canonical_url": f"https://www.toolbox24.org/{category_slug}",
     }
+    if contact_angle_deg is not None:
+        out_payload["contact_angle_deg"] = contact_angle_deg
+        out_payload["cos_contact_angle"] = round(cos_theta or 0.0, 6)
+    return out_payload

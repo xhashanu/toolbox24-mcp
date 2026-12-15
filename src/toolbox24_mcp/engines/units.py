@@ -15,6 +15,7 @@ import math
 import re
 import time
 from collections.abc import Set as AbstractSet
+from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, getcontext
 from fractions import Fraction
 from pathlib import Path
@@ -307,30 +308,37 @@ def _php_round(val: float) -> int:
     return int(Decimal(str(val)).quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
-def _load_cached_currency_rates() -> dict[str, Decimal]:
+def _load_cached_currency_rates_with_meta() -> tuple[dict[str, Decimal], dict[str, Any]]:
     """Read optional cached live ECB rates from ~/.cache/toolbox24/rates.json if present and fresh.
 
-    Returns a mapping of lowercase currency code -> units per 1 USD. Never blocks on network.
+    Returns ``(rates_map, metadata)`` where ``rates_map`` maps lowercase currency code -> units per 1 USD.
+    Never blocks on network.
     """
     cache_path = Path.home() / ".cache" / "toolbox24" / "rates.json"
+    default_meta: dict[str, Any] = {
+        "source": "catalog_static_snapshot",
+        "rate_date": "static_catalog_snapshot",
+        "ttl_seconds": _CURRENCY_CACHE_TTL_SECONDS,
+        "is_live_cached": False,
+    }
     try:
         if not cache_path.is_file():
-            return {}
+            return {}, default_meta
         stat = cache_path.stat()
         if (time.time() - stat.st_mtime) > _CURRENCY_CACHE_TTL_SECONDS:
-            return {}
+            return {}, default_meta
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
-            return {}
+            return {}, default_meta
 
         # Optional embedded timestamp freshness check
         fetched_at = payload.get("fetched_at") or payload.get("timestamp")
         if isinstance(fetched_at, (int, float)) and (time.time() - float(fetched_at)) > _CURRENCY_CACHE_TTL_SECONDS:
-            return {}
+            return {}, default_meta
 
         raw_rates = payload.get("rates") if isinstance(payload.get("rates"), dict) else payload
         if not isinstance(raw_rates, dict):
-            return {}
+            return {}, default_meta
 
         base = str(payload.get("base", "USD")).strip().upper()
         parsed: dict[str, Decimal] = {}
@@ -345,24 +353,41 @@ def _load_cached_currency_rates() -> dict[str, Decimal]:
                 parsed[k.strip().lower()] = dec
 
         if not parsed:
-            return {}
+            return {}, default_meta
+
+        ts = float(fetched_at) if isinstance(fetched_at, (int, float)) else stat.st_mtime
+        iso_ts = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rate_date = str(payload.get("date") or iso_ts[:10])
+        meta: dict[str, Any] = {
+            "source": str(payload.get("source") or "ecb_cached"),
+            "rate_date": rate_date,
+            "rate_timestamp_utc": iso_ts,
+            "ttl_seconds": _CURRENCY_CACHE_TTL_SECONDS,
+            "is_live_cached": True,
+        }
 
         if base == "USD":
             parsed.setdefault("usd", Decimal(1))
-            return parsed
+            return parsed, meta
 
         parsed.setdefault(base.lower(), Decimal(1))
         usd_per_base = parsed.get("usd")
         if usd_per_base is None or usd_per_base <= 0:
-            return {}
+            return {}, default_meta
 
         normalized: dict[str, Decimal] = {"usd": Decimal(1)}
         for code, rate_in_base in parsed.items():
             if code != "usd":
                 normalized[code] = rate_in_base / usd_per_base
-        return normalized
+        return normalized, meta
     except (OSError, json.JSONDecodeError, ValueError, TypeError):
-        return {}
+        return {}, default_meta
+
+
+def _load_cached_currency_rates() -> dict[str, Decimal]:
+    """Return cached currency rates mapping lowercase code -> units per 1 USD."""
+    rates, _ = _load_cached_currency_rates_with_meta()
+    return rates
 
 
 # ---------------------------------------------------------------------------
@@ -1054,14 +1079,32 @@ def convert_units(
 
         factor_override_src: Fraction | None = None
         factor_override_dst: Fraction | None = None
+        currency_meta: dict[str, Any] | None = None
         if cat_slug == "currency":
-            live_rates = _load_cached_currency_rates()
+            live_rates, currency_meta = _load_cached_currency_rates_with_meta()
             if live_rates:
                 r_src = live_rates.get(from_key.lower())
                 r_dst = live_rates.get(to_key.lower())
                 if r_src is not None and r_dst is not None:
                     factor_override_src = Fraction(1) / Fraction(r_src)
                     factor_override_dst = Fraction(1) / Fraction(r_dst)
+                else:
+                    currency_meta = {
+                        "source": "catalog_static_snapshot",
+                        "rate_date": "static_catalog_snapshot",
+                        "ttl_seconds": _CURRENCY_CACHE_TTL_SECONDS,
+                        "is_live_cached": False,
+                    }
+
+        if cat_slug == "sound":
+            disambiguation_parts.append(
+                "Logarithmic level-ratio scale (1 B = 10 dB; 1 Np = 20/ln(10) dB ≈ 8.6859 dB field-ratio convention); "
+                "absolute sound levels such as dB SPL require an explicit reference quantity (e.g., 20 µPa)."
+            )
+        elif (src_type == "reciprocal" or dst_type == "reciprocal") and src_type != dst_type:
+            disambiguation_parts.append(
+                f"Mixed linear/reciprocal conversion ({from_display} <-> {to_display}): magnitude scales inversely (y = k / x)."
+            )
 
         si_frac, out_frac, f_src, o_src = _convert_numeric_fraction(
             val_frac,
@@ -1131,20 +1174,55 @@ def convert_units(
                 "equation": f"{step1}; {step2}",
             }
 
+    _CAT_CITATION_DEFAULTS = {
+        "currency": "ISO 4217 Currency Codes",
+        "color": "W3C CSS Color Module",
+        "numbers": "Positional Radix Representation",
+        "typography": "W3C CSS / PostScript Point",
+        "data": "IEC 80000-13 / IEEE 1541",
+        "data-transfer": "IEC 80000-13 / ITU-T",
+        "fuel-economy": "EPA 40 CFR Part 600 / ISO 7111",
+    }
+    domain_std = str(cat.get("iso_standard") or _CAT_CITATION_DEFAULTS.get(cat_slug) or "ISO 80000")
     citation: dict[str, str] = {
-        "standard": "ISO 80000",
-        "nist_reference": "NIST SP 811",
-        "codata_version": "2022",
+        "standard": domain_std,
         "canonical_url": canonical_url,
     }
+    if cat_slug not in ("currency", "color", "numbers", "typography"):
+        citation["nist_reference"] = "NIST SP 811"
+        citation["codata_version"] = "2022"
     if cat.get("iso_standard"):
         citation["iso_standard"] = str(cat["iso_standard"])
 
     # Honest metrological provenance (sig-figs only from explicit string inputs)
     provenance: dict[str, Any] = {
         "precision_digits": int(precision),
-        "is_exact_si_factor": "/" in str(u_from.get("factor_to_si", "")) or len(str(u_from.get("factor_to_si", ""))) <= 12,
+        "is_exact_si_factor": (
+            False
+            if cat_slug == "currency"
+            else ("/" in str(u_from.get("factor_to_si", "")) or len(str(u_from.get("factor_to_si", ""))) <= 12)
+        ),
     }
+    if cat_slug == "temperature-interval":
+        provenance["conversion_semantics"] = "interval_difference"
+    elif src_type == "reciprocal" or dst_type == "reciprocal":
+        provenance["conversion_semantics"] = "reciprocal"
+    elif src_type == "affine" or dst_type == "affine":
+        provenance["conversion_semantics"] = "affine_absolute"
+    if cat_slug == "currency" and currency_meta is not None:
+        provenance["currency_rate_source"] = currency_meta["source"]
+        provenance["currency_rate_date"] = currency_meta["rate_date"]
+        if currency_meta.get("rate_timestamp_utc"):
+            provenance["currency_rate_timestamp_utc"] = currency_meta["rate_timestamp_utc"]
+        provenance["currency_cache_ttl_seconds"] = currency_meta["ttl_seconds"]
+        citation["rate_source"] = str(currency_meta["source"])
+        citation["rate_date"] = str(currency_meta["rate_date"])
+        if not currency_meta.get("is_live_cached"):
+            disambiguation_parts.append(
+                "Using deterministic static catalog snapshot exchange rates (offline mode); supply ~/.cache/toolbox24/rates.json for dated ECB rates."
+            )
+    if cat_slug == "sound":
+        provenance["reference_convention"] = "dimensionless_level_ratio (1 Np = 20/ln(10) dB field ratio)"
     if isinstance(value, str):
         sf = _count_string_sigfigs(value)
         if sf is not None:

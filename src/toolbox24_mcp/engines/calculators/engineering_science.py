@@ -37,8 +37,24 @@ def _calc_heat_exchanger_lmtd(params: dict[str, Any]) -> dict[str, Any]:
     t_cold_out = _f(params, "t_cold_out_c", 50.0)
     flow = str(params.get("flow_arrangement", "counter_flow")).strip().lower()
     u_coeff = _f(params, "overall_u_w_m2k", 500.0)
+    ft = _f(params, "lmtd_correction_factor_ft", 1.0)
     area_m2 = params.get("area_m2")
     heat_duty_w = params.get("heat_duty_w")
+
+    for t_name, t_val in (
+        ("t_hot_in_c", t_hot_in),
+        ("t_hot_out_c", t_hot_out),
+        ("t_cold_in_c", t_cold_in),
+        ("t_cold_out_c", t_cold_out),
+    ):
+        if t_val <= -273.15:
+            raise ToolError(f"{t_name} ({t_val} °C) must be above absolute zero (-273.15 °C).")
+    if u_coeff <= 0:
+        raise ToolError("overall_u_w_m2k must be > 0.")
+    if not (0.0 < ft <= 1.0):
+        raise ToolError("lmtd_correction_factor_ft must be in (0, 1].")
+    if area_m2 is not None and heat_duty_w is not None:
+        raise ToolError("Provide either 'area_m2' or 'heat_duty_w', not both.")
 
     if flow == "parallel_flow":
         dt1 = t_hot_in - t_cold_in
@@ -57,6 +73,8 @@ def _calc_heat_exchanger_lmtd(params: dict[str, Any]) -> dict[str, Any]:
             "delta_t1_k": round(dt1, 4),
             "delta_t2_k": round(dt2, 4),
             "lmtd_k": None,
+            "overall_u_w_m2k": u_coeff,
+            "lmtd_correction_factor_ft": ft,
             "diagnostics": {
                 "status": "FAIL",
                 "regime": "temperature_cross",
@@ -77,46 +95,56 @@ def _calc_heat_exchanger_lmtd(params: dict[str, Any]) -> dict[str, Any]:
         lmtd = dt1
     else:
         lmtd = (dt1 - dt2) / math.log(dt1 / dt2)
+    effective_lmtd = lmtd * ft
 
     out: dict[str, Any] = {
         "flow_arrangement": flow,
         "delta_t1_k": round(dt1, 4),
         "delta_t2_k": round(dt2, 4),
         "lmtd_k": round(lmtd, 6),
+        "lmtd_correction_factor_ft": ft,
+        "effective_lmtd_k": round(effective_lmtd, 6),
         "overall_u_w_m2k": u_coeff,
     }
     if area_m2 is not None:
         a = float(area_m2)
-        if a <= 0:
-            raise ToolError("area_m2 must be > 0.")
-        q_w = u_coeff * a * lmtd
+        if not math.isfinite(a) or a <= 0:
+            raise ToolError("area_m2 must be finite and > 0.")
+        q_w = u_coeff * a * effective_lmtd
         out["area_m2"] = a
         out["heat_duty_w"] = round(q_w, 4)
         out["heat_duty_kw"] = round(q_w / 1000.0, 6)
     elif heat_duty_w is not None:
         q_w = float(heat_duty_w)
-        if q_w <= 0 or u_coeff <= 0:
-            raise ToolError("heat_duty_w and overall_u_w_m2k must be > 0.")
-        req_a = q_w / (u_coeff * lmtd)
+        if not math.isfinite(q_w) or q_w <= 0:
+            raise ToolError("heat_duty_w must be finite and > 0.")
+        req_a = q_w / (u_coeff * effective_lmtd)
         out["heat_duty_w"] = q_w
         out["required_area_m2"] = round(req_a, 6)
 
+    warnings: list[str] = []
+    recs: list[str] = []
     min_approach = min(dt1, dt2)
-    status = "WARN" if min_approach < 5.0 else "OK"
+    status = "OK"
+    regime = "feasible"
+    if t_hot_out > t_hot_in or t_cold_out < t_cold_in:
+        status = "WARN"
+        regime = "inconsistent_stream_direction"
+        warnings.append("Hot stream outlet exceeds inlet or cold stream outlet is below inlet; verify stream temperature assignments.")
+    if min_approach < 5.0:
+        status = "WARN"
+        regime = "tight_pinch"
+        warnings.append(f"Pinch approach temperature ({min_approach:.2f} K) is below 5 K; required heat-transfer area grows rapidly.")
+        recs.append("Verify fouling factor and multi-pass correction factor F_t.")
+    if u_coeff > 20000.0:
+        status = "WARN"
+        warnings.append(f"Overall U ({u_coeff:.1f} W/(m²·K)) exceeds typical condensing/boiling equipment limits.")
     out["diagnostics"] = {
         "status": status,
-        "regime": "tight_pinch" if status == "WARN" else "feasible",
+        "regime": regime,
         "physical_bounds_ok": True,
-        "warnings": (
-            [f"Pinch approach temperature ({min_approach:.2f} K) is below 5 K; required heat-transfer area grows rapidly."]
-            if status == "WARN"
-            else []
-        ),
-        "recommendations": (
-            ["Verify fouling factor and multi-pass correction factor F_t."]
-            if status == "WARN"
-            else []
-        ),
+        "warnings": warnings,
+        "recommendations": recs,
     }
     return out
 
@@ -254,51 +282,179 @@ def _calc_isentropic_compressible_flow(params: dict[str, Any]) -> dict[str, Any]
     }
 
 
+def _iso5167_orifice_cd(beta: float, re_d: float, d_pipe_m: float, tapping: str) -> float:
+    """Reader-Harris/Gallagher (ISO 5167-2) orifice plate discharge coefficient C."""
+    re_eff = max(re_d, 100.0)
+    d_mm = d_pipe_m * 1000.0
+    if tapping == "corner":
+        l1 = 0.0
+        l2p = 0.0
+    elif tapping == "flange":
+        l1 = 25.4 / d_mm
+        l2p = 25.4 / d_mm
+    else:  # d_d2 (D and D/2)
+        l1 = 1.0
+        l2p = 0.47
+
+    a_term = (19000.0 * beta / re_eff) ** 0.8
+    m2p = (2.0 * l2p) / (1.0 - beta)
+    c = (
+        0.5961
+        + 0.0261 * (beta**2)
+        - 0.216 * (beta**8)
+        + 0.000521 * ((1e6 * beta / re_eff) ** 0.7)
+        + (0.0188 + 0.0063 * a_term) * (beta**3.5) * ((1e6 / re_eff) ** 0.3)
+        + (0.043 + 0.080 * math.exp(-10.0 * l1) - 0.123 * math.exp(-7.0 * l1))
+        * (1.0 - 0.11 * a_term)
+        * ((beta**4) / (1.0 - beta**4))
+        - 0.031 * (m2p - 0.8 * (m2p**1.1)) * (beta**1.3)
+    )
+    if d_mm < 71.12:
+        c += 0.011 * (0.75 - beta) * (2.8 - d_mm / 25.4)
+    return c
+
+
 def _calc_orifice_venturi_flowmeter(params: dict[str, Any]) -> dict[str, Any]:
     d_pipe_m = _f(params, "pipe_diameter_m", 0.1)
     d_throat_m = _f(params, "throat_diameter_m", 0.05)
     delta_p_pa = _f(params, "delta_p_pa", 25000.0)
     rho = _f(params, "density_kg_m3", 998.2)
     meter_type = str(params.get("meter_type", "orifice")).strip().lower()
-    default_cd = 0.985 if meter_type == "venturi" else 0.61
-    c_d = _f(params, "discharge_coefficient", default_cd)
+    tapping = str(params.get("tapping", "flange")).strip().lower()
+    venturi_finish = str(params.get("venturi_finish", "machined")).strip().lower()
+    fluid_phase = str(params.get("fluid_phase", "liquid")).strip().lower()
+    mu_pa_s = params.get("viscosity_pa_s")
+    p1_pa = params.get("upstream_pressure_pa")
+    kappa = _f(params, "isentropic_exponent_kappa", 1.4)
+    cd_override = params.get("discharge_coefficient")
 
     if d_pipe_m <= 0 or d_throat_m <= 0 or d_throat_m >= d_pipe_m:
         raise ToolError("Requires 0 < throat_diameter_m < pipe_diameter_m.")
-    if delta_p_pa < 0 or rho <= 0 or not (0.1 <= c_d <= 1.05):
-        raise ToolError("Requires delta_p_pa >= 0, density_kg_m3 > 0, and discharge_coefficient in [0.1, 1.05].")
+    if delta_p_pa < 0 or rho <= 0:
+        raise ToolError("Requires delta_p_pa >= 0 and density_kg_m3 > 0.")
+    if meter_type not in ("orifice", "venturi"):
+        raise ToolError(f"Unsupported meter_type {meter_type!r}; expected 'orifice' or 'venturi'.")
+    if tapping not in ("corner", "flange", "d_d2"):
+        raise ToolError(f"Unsupported tapping {tapping!r}; expected 'corner', 'flange', or 'd_d2'.")
+    if fluid_phase not in ("liquid", "gas"):
+        raise ToolError(f"Unsupported fluid_phase {fluid_phase!r}; expected 'liquid' or 'gas'.")
+    if kappa <= 1.0:
+        raise ToolError("isentropic_exponent_kappa must be > 1.0.")
 
     beta = d_throat_m / d_pipe_m
     area_throat = math.pi * (d_throat_m**2) / 4.0
-    q_m3_s = c_d * area_throat * math.sqrt((2.0 * delta_p_pa) / (rho * (1.0 - beta**4)))
-    m_dot_kg_s = q_m3_s * rho
+    geom_factor = area_throat / math.sqrt(1.0 - beta**4)
+
+    # Expansibility factor epsilon (ISO 5167-2 / 5167-4)
+    dp_ratio: float | None = None
+    if fluid_phase == "gas":
+        if p1_pa is None:
+            raise ToolError("upstream_pressure_pa is required when fluid_phase='gas' to compute ISO 5167 expansibility factor.")
+        p1 = _f(params, "upstream_pressure_pa")
+        if p1 <= 0 or delta_p_pa >= p1:
+            raise ToolError("Requires upstream_pressure_pa > 0 and delta_p_pa < upstream_pressure_pa.")
+        dp_ratio = delta_p_pa / p1
+        tau = 1.0 - dp_ratio
+        if meter_type == "orifice":
+            eps = 1.0 - (0.351 + 0.256 * (beta**4) + 0.93 * (beta**8)) * (1.0 - tau ** (1.0 / kappa))
+        else:
+            b4 = beta**4
+            t_exp = tau ** (2.0 / kappa)
+            eps = math.sqrt(
+                (kappa * t_exp / (kappa - 1.0))
+                * ((1.0 - b4) / (1.0 - b4 * t_exp))
+                * ((1.0 - tau ** ((kappa - 1.0) / kappa)) / (1.0 - tau))
+            )
+    else:
+        eps = 1.0
+
+    # Discharge coefficient C_d (Reader-Harris/Gallagher iterative for orifice, or ISO 5167-4 for Venturi)
+    mu_val = _f(params, "viscosity_pa_s") if mu_pa_s is not None else None
+    if mu_val is not None and mu_val <= 0:
+        raise ToolError("viscosity_pa_s must be > 0.")
+
+    iterations = 0
+    if cd_override is not None:
+        c_d = _f(params, "discharge_coefficient")
+        if not (0.1 <= c_d <= 1.05):
+            raise ToolError("discharge_coefficient must be in [0.1, 1.05].")
+        cd_method = "user_override"
+        m_dot_kg_s = c_d * eps * geom_factor * math.sqrt(2.0 * rho * delta_p_pa)
+        re_d = (4.0 * m_dot_kg_s) / (math.pi * mu_val * d_pipe_m) if mu_val is not None else None
+    elif meter_type == "venturi":
+        venturi_cds = {"as_cast": 0.984, "machined": 0.995, "rough_welded": 0.985}
+        if venturi_finish not in venturi_cds:
+            raise ToolError(f"Unsupported venturi_finish {venturi_finish!r}; expected {list(venturi_cds.keys())}.")
+        c_d = venturi_cds[venturi_finish]
+        cd_method = f"iso5167_4_venturi_{venturi_finish}"
+        m_dot_kg_s = c_d * eps * geom_factor * math.sqrt(2.0 * rho * delta_p_pa)
+        re_d = (4.0 * m_dot_kg_s) / (math.pi * mu_val * d_pipe_m) if mu_val is not None else None
+    else:
+        mu_eff = mu_val if mu_val is not None else 1.002e-3
+        c_d = 0.605
+        m_dot_kg_s = c_d * eps * geom_factor * math.sqrt(2.0 * rho * delta_p_pa)
+        re_d = (4.0 * m_dot_kg_s) / (math.pi * mu_eff * d_pipe_m)
+        if delta_p_pa > 0:
+            for it in range(1, 31):
+                iterations = it
+                c_new = _iso5167_orifice_cd(beta, re_d, d_pipe_m, tapping)
+                m_new = c_new * eps * geom_factor * math.sqrt(2.0 * rho * delta_p_pa)
+                re_new = (4.0 * m_new) / (math.pi * mu_eff * d_pipe_m)
+                if abs(c_new - c_d) < 1e-9:
+                    c_d, m_dot_kg_s, re_d = c_new, m_new, re_new
+                    break
+                c_d, m_dot_kg_s, re_d = c_new, m_new, re_new
+        cd_method = f"iso5167_2_reader_harris_gallagher_{tapping}"
+
+    q_m3_s = m_dot_kg_s / rho
     v_pipe = q_m3_s / (math.pi * (d_pipe_m**2) / 4.0)
     v_throat = q_m3_s / area_throat
 
-    beta_warn = not (0.1 <= beta <= 0.75)
+    warnings: list[str] = []
+    recs: list[str] = []
+    if meter_type == "orifice":
+        if not (0.10 <= beta <= 0.75):
+            warnings.append(f"Beta ratio ({beta:.3f}) is outside ISO 5167-2 orifice range [0.10, 0.75].")
+        if d_throat_m < 0.0125:
+            warnings.append(f"Orifice bore d ({d_throat_m*1000:.2f} mm) is below ISO 5167-2 minimum (12.5 mm).")
+        if not (0.05 <= d_pipe_m <= 1.0):
+            warnings.append(f"Pipe diameter D ({d_pipe_m*1000:.1f} mm) is outside ISO 5167-2 range [50 mm, 1000 mm].")
+        if re_d is not None and re_d < 5000.0 and delta_p_pa > 0:
+            warnings.append(f"Pipe Reynolds number ({re_d:.0f}) is below ISO 5167-2 minimum (5000).")
+        if mu_val is None:
+            warnings.append("viscosity_pa_s omitted; Reader-Harris/Gallagher C_d iterated assuming water viscosity (1.002e-3 Pa·s).")
+    else:
+        if not (0.30 <= beta <= 0.75):
+            warnings.append(f"Beta ratio ({beta:.3f}) is outside ISO 5167-4 Venturi range [0.30, 0.75].")
+        if re_d is not None and re_d < 2e5 and delta_p_pa > 0:
+            warnings.append(f"Pipe Reynolds number ({re_d:.0f}) is below ISO 5167-4 Venturi standard band (>= 2e5).")
+    if dp_ratio is not None and dp_ratio > 0.25:
+        warnings.append(f"Pressure ratio dP/p1 ({dp_ratio:.3f}) exceeds ISO 5167 limit of 0.25.")
+
+    status = "WARN" if warnings else "OK"
+    if warnings:
+        recs.append("Verify ISO 5167-2 / ISO 5167-4 geometric and Reynolds applicability limits.")
+
     return {
         "meter_type": meter_type,
+        "fluid_phase": fluid_phase,
         "beta_ratio": round(beta, 5),
-        "discharge_coefficient": c_d,
+        "discharge_coefficient": round(c_d, 6),
+        "cd_method": cd_method,
+        "expansibility_factor": round(eps, 6),
+        "reynolds_number": round(re_d, 2) if re_d is not None else None,
+        "solver_iterations": iterations,
         "volumetric_flow_m3_s": round(q_m3_s, 8),
         "volumetric_flow_l_min": round(q_m3_s * 60_000.0, 4),
         "mass_flow_kg_s": round(m_dot_kg_s, 6),
         "pipe_velocity_m_s": round(v_pipe, 4),
         "throat_velocity_m_s": round(v_throat, 4),
         "diagnostics": {
-            "status": "WARN" if beta_warn else "OK",
-            "regime": "beta_out_of_iso5167_band" if beta_warn else "iso5167_standard_band",
+            "status": status,
+            "regime": "outside_iso5167_limits" if warnings else "iso5167_applicable",
             "physical_bounds_ok": True,
-            "warnings": (
-                [f"Beta ratio ({beta:.3f}) lies outside ISO 5167 recommended range [0.10, 0.75]."]
-                if beta_warn
-                else []
-            ),
-            "recommendations": (
-                ["Resize orifice/venturi bore so 0.20 <= beta <= 0.70 for optimal differential-pressure accuracy."]
-                if beta_warn
-                else []
-            ),
+            "warnings": warnings,
+            "recommendations": recs,
         },
     }
 
@@ -365,6 +521,10 @@ def _calc_euler_column_buckling(params: dict[str, Any]) -> dict[str, Any]:
 
     if e_pa <= 0 or i_m4 <= 0 or length_m <= 0 or k_factor <= 0:
         raise ToolError("youngs_modulus_pa, moment_of_inertia_m4, length_m, and effective_length_k must be > 0.")
+    if area_m2 is not None and _f(params, "area_m2") <= 0:
+        raise ToolError("area_m2 must be > 0.")
+    if applied_n is not None and _f(params, "applied_load_n") < 0:
+        raise ToolError("applied_load_n must be >= 0.")
 
     eff_len = k_factor * length_m
     p_cr = (math.pi**2 * e_pa * i_m4) / (eff_len**2)
@@ -419,38 +579,79 @@ def _calc_stress_strain_von_mises(params: dict[str, Any]) -> dict[str, Any]:
     txy = _f(params, "tau_xy_mpa", 30.0)
     yield_mpa = _f(params, "yield_strength_mpa", 250.0)
     e_gpa = _f(params, "youngs_modulus_gpa", 200.0)
+    nu = _f(params, "poissons_ratio", 0.3)
+    stress_state = str(params.get("stress_state", "plane_stress")).strip().lower()
 
     if yield_mpa <= 0 or e_gpa <= 0:
         raise ToolError("yield_strength_mpa and youngs_modulus_gpa must be > 0.")
+    if not (-1.0 < nu < 0.5):
+        raise ToolError("poissons_ratio must satisfy -1.0 < nu < 0.5 for stable isotropic elasticity.")
+    if stress_state not in ("plane_stress", "plane_strain"):
+        raise ToolError(f"Unsupported stress_state {stress_state!r}; expected 'plane_stress' or 'plane_strain'.")
 
     avg = 0.5 * (sx + sy)
     rad = math.hypot(0.5 * (sx - sy), txy)
     s1 = avg + rad
     s2 = avg - rad
     tau_max = rad
-    von_mises = math.sqrt(sx * sx - sx * sy + sy * sy + 3.0 * txy * txy)
-    fos = yield_mpa / von_mises if von_mises > 0 else math.inf
-    axial_strain_x = (sx / (e_gpa * 1000.0))
 
+    e_mpa = e_gpa * 1000.0
+    g_gpa = e_gpa / (2.0 * (1.0 + nu))
+    g_mpa = g_gpa * 1000.0
+    gamma_xy = txy / g_mpa
+
+    if stress_state == "plane_stress":
+        sz = 0.0
+        eps_x = (sx - nu * sy) / e_mpa
+        eps_y = (sy - nu * sx) / e_mpa
+        eps_z = -nu * (sx + sy) / e_mpa
+    else:
+        sz = nu * (sx + sy)
+        eps_x = ((1.0 - nu * nu) * sx - nu * (1.0 + nu) * sy) / e_mpa
+        eps_y = ((1.0 - nu * nu) * sy - nu * (1.0 + nu) * sx) / e_mpa
+        eps_z = 0.0
+
+    von_mises = math.sqrt(0.5 * ((s1 - s2) ** 2 + (s2 - sz) ** 2 + (sz - s1) ** 2))
+    eps_avg = 0.5 * (eps_x + eps_y)
+    eps_rad = math.hypot(0.5 * (eps_x - eps_y), 0.5 * gamma_xy)
+    eps_1 = eps_avg + eps_rad
+    eps_2 = eps_avg - eps_rad
+    fos = yield_mpa / von_mises if von_mises > 0 else math.inf
+
+    warnings: list[str] = []
+    recs: list[str] = []
     if von_mises >= yield_mpa:
         status, regime = "FAIL", "plastic_yielding"
-        warnings = [f"von Mises stress ({von_mises:.2f} MPa) meets or exceeds yield strength ({yield_mpa:.2f} MPa)."]
-        recs = ["Increase cross-sectional area or select a higher-yield alloy."]
+        warnings.append(f"von Mises stress ({von_mises:.2f} MPa) meets or exceeds yield strength ({yield_mpa:.2f} MPa); linear Hooke's law strains are invalid post-yield.")
+        recs.append("Increase cross-sectional area or select a higher-yield alloy.")
     elif fos < 1.5:
         status, regime = "WARN", "low_yield_margin"
-        warnings = [f"Yield safety factor ({fos:.2f}) is below 1.5."]
-        recs = ["Review fatigue/stress-concentration factors (K_t) and target FoS >= 1.5."]
+        warnings.append(f"Yield safety factor ({fos:.2f}) is below 1.5.")
+        recs.append("Review fatigue/stress-concentration factors (K_t) and target FoS >= 1.5.")
     else:
         status, regime = "OK", "elastic"
-        warnings, recs = [], []
+
+    if nu < 0.0:
+        if status == "OK":
+            status = "WARN"
+        warnings.append(f"Negative Poisson's ratio (nu={nu}) represents an auxetic metamaterial.")
 
     return {
+        "stress_state": stress_state,
+        "poissons_ratio": nu,
+        "shear_modulus_gpa": round(g_gpa, 4),
         "principal_sigma1_mpa": round(s1, 4),
         "principal_sigma2_mpa": round(s2, 4),
+        "sigma_z_mpa": round(sz, 4),
         "max_in_plane_shear_mpa": round(tau_max, 4),
         "von_mises_mpa": round(von_mises, 4),
         "yield_safety_factor": round(fos, 4) if math.isfinite(fos) else None,
-        "uniaxial_strain_x": float(f"{axial_strain_x:.6e}"),
+        "strain_x": float(f"{eps_x:.6e}"),
+        "strain_y": float(f"{eps_y:.6e}"),
+        "strain_z": float(f"{eps_z:.6e}"),
+        "shear_strain_xy": float(f"{gamma_xy:.6e}"),
+        "principal_strain_1": float(f"{eps_1:.6e}"),
+        "principal_strain_2": float(f"{eps_2:.6e}"),
         "diagnostics": {
             "status": status,
             "regime": regime,
@@ -674,13 +875,15 @@ def _calc_blackbody_planck_wien(params: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "temperature_k": t_k,
         "emissivity": emissivity,
+        "emissivity_assumption": "graybody_constant_emissivity" if emissivity < 1.0 else "ideal_blackbody",
         "radiant_exitance_w_m2": float(f"{exitance:.6e}"),
         "wien_peak_wavelength_nm": round(wien_m * 1e9, 3),
         "wien_peak_wavelength_um": round(wien_m * 1e6, 6),
     }
 
     if wavelength_nm is not None:
-        lam_m = float(wavelength_nm) * 1e-9
+        lam_nm = _f(params, "wavelength_nm")
+        lam_m = lam_nm * 1e-9
         if lam_m <= 0:
             raise ToolError("wavelength_nm must be > 0.")
         x = (PLANCK_H * SPEED_OF_LIGHT) / (lam_m * BOLTZMANN_K * t_k)
@@ -688,8 +891,24 @@ def _calc_blackbody_planck_wien(params: dict[str, Any]) -> dict[str, Any]:
             b_lam = 0.0
         else:
             b_lam = (2.0 * PLANCK_H * (SPEED_OF_LIGHT**2)) / ((lam_m**5) * math.expm1(x))
-        out["wavelength_nm"] = float(wavelength_nm)
-        out["spectral_radiance_w_sr_m3"] = float(f"{b_lam:.6e}")
+        emitted_lam = emissivity * b_lam
+        out["wavelength_nm"] = lam_nm
+        out["blackbody_spectral_radiance_w_sr_m3"] = float(f"{b_lam:.6e}")
+        out["spectral_radiance_w_sr_m3"] = float(f"{emitted_lam:.6e}")
+        out["spectral_exitance_w_m3"] = float(f"{math.pi * emitted_lam:.6e}")
+
+    warnings: list[str] = []
+    if emissivity < 1.0 and wavelength_nm is not None:
+        warnings.append("Graybody approximation applied: spectral radiance scaled by constant emissivity.")
+    if t_k < 1.0 or t_k > 1e5:
+        warnings.append(f"Extreme temperature ({t_k} K): verify continuum thermal equilibrium assumptions.")
+    out["diagnostics"] = {
+        "status": "WARN" if (t_k < 1.0 or t_k > 1e5) else "OK",
+        "regime": "graybody" if emissivity < 1.0 else "ideal_blackbody",
+        "physical_bounds_ok": True,
+        "warnings": warnings,
+        "recommendations": [],
+    }
     return out
 
 

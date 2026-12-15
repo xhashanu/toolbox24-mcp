@@ -83,6 +83,7 @@ def test_stdio_subprocess_zero_stdout_leakage_and_list_changed():
             "manage_categories",
             "resolve_unit_symbol",
             "search_tools",
+            "smart_solve",
         ]
     finally:
         proc.terminate()
@@ -123,4 +124,4 @@ def test_public_http_cors_preflight_and_well_known_server_card(monkeypatch):
         assert card.status_code == 200
         payload = card.json()
         assert payload["serverInfo"]["version"] == __version__
-        assert len(payload["tools"]) == 7
+        assert len(payload["tools"]) == 8

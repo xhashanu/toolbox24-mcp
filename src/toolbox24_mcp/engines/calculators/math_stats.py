@@ -48,16 +48,67 @@ def _mat_det(m: list[list[float]]) -> float:
 def _calc_matrix(params: dict[str, Any]) -> dict[str, Any]:
     op = str(params.get("operation", "determinant")).strip().lower()
     a = [[float(x) for x in row] for row in params.get("a", [[1, 2], [3, 4]])]
+    if not a or not a[0]:
+        raise ToolError("Matrix 'a' must be non-empty.")
+    rows, cols = len(a), len(a[0])
+    if any(len(r) != cols for r in a):
+        raise ToolError("Matrix 'a' must be rectangular.")
     if op in ("det", "determinant"):
+        if rows != cols:
+            raise ToolError("Determinant requires a square matrix.")
         return {"operation": "determinant", "determinant": round(_mat_det(a), 10)}
     if op == "transpose":
         return {"operation": "transpose", "result": [list(col) for col in zip(*a, strict=True)]}
     if op == "trace":
-        return {"operation": "trace", "trace": sum(a[i][i] for i in range(min(len(a), len(a[0]))))}
+        return {"operation": "trace", "trace": sum(a[i][i] for i in range(min(rows, cols)))}
+    if op in ("add", "subtract", "sub"):
+        b = [[float(x) for x in row] for row in params.get("b", a)]
+        if len(b) != rows or any(len(r) != cols for r in b):
+            raise ToolError("Matrix 'b' must have the same dimensions as 'a'.")
+        sign = 1.0 if op == "add" else -1.0
+        return {"operation": op, "result": [[a[i][j] + sign * b[i][j] for j in range(cols)] for i in range(rows)]}
     if op in ("mul", "multiply"):
         b = [[float(x) for x in row] for row in params.get("b", a)]
-        res = [[sum(a[i][k] * b[k][j] for k in range(len(b))) for j in range(len(b[0]))] for i in range(len(a))]
+        if cols != len(b):
+            raise ToolError(f"Matrix multiply dimension mismatch: ({rows}x{cols}) * ({len(b)}x{len(b[0])}).")
+        res = [[sum(a[i][k] * b[k][j] for k in range(len(b))) for j in range(len(b[0]))] for i in range(rows)]
         return {"operation": "multiply", "result": res}
+    if op == "inverse":
+        if rows != cols:
+            raise ToolError("Matrix inverse requires a square matrix.")
+        n = rows
+        aug = [a[i][:] + [1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+        for i in range(n):
+            pivot = max(range(i, n), key=lambda r: abs(aug[r][i]))
+            if abs(aug[pivot][i]) < 1e-12:
+                raise ToolError("Matrix is singular and cannot be inverted.")
+            aug[i], aug[pivot] = aug[pivot], aug[i]
+            div = aug[i][i]
+            aug[i] = [v / div for v in aug[i]]
+            for r in range(n):
+                if r != i:
+                    fac = aug[r][i]
+                    aug[r] = [aug[r][c] - fac * aug[i][c] for c in range(2 * n)]
+        inv = [[round(aug[i][n + j], 10) for j in range(n)] for i in range(n)]
+        return {"operation": "inverse", "result": inv}
+    if op == "rank":
+        mat = [row[:] for row in a]
+        rank = 0
+        r_idx = 0
+        for c in range(cols):
+            if r_idx >= rows:
+                break
+            piv = max(range(r_idx, rows), key=lambda r: abs(mat[r][c]))
+            if abs(mat[piv][c]) < 1e-12:
+                continue
+            mat[r_idx], mat[piv] = mat[piv], mat[r_idx]
+            for r in range(r_idx + 1, rows):
+                fac = mat[r][c] / mat[r_idx][c]
+                for k in range(c, cols):
+                    mat[r][k] -= fac * mat[r_idx][k]
+            rank += 1
+            r_idx += 1
+        return {"operation": "rank", "rank": rank}
     raise ToolError(f"Unsupported matrix operation: {op!r}")
 
 
@@ -104,29 +155,71 @@ def _calc_logarithm(params: dict[str, Any]) -> dict[str, Any]:
 
 def _calc_root_finding(params: dict[str, Any]) -> dict[str, Any]:
     expr = str(params.get("expression", "x^2 - 2"))
+    method = str(params.get("method", "bisection")).strip().lower()
+    tol = _f(params, "tolerance", 1e-12)
+    max_iter = max(1, min(200, int(params.get("max_iterations", 80))))
     a = _f(params, "a", 0.0)
     b = _f(params, "b", 2.0)
+
+    if method == "newton":
+        x = a
+        for it in range(1, max_iter + 1):
+            fx = safe_eval_expr(expr, {"x": x})
+            if abs(fx) < tol:
+                return {"expression": expr, "method": "newton", "root": x, "f_root": fx, "solver_iterations": it}
+            h = max(1e-7 * max(1.0, abs(x)), 1e-9)
+            dfx = (safe_eval_expr(expr, {"x": x + h}) - safe_eval_expr(expr, {"x": x - h})) / (2.0 * h)
+            if abs(dfx) < 1e-15:
+                raise ToolError("Newton-Raphson derivative near zero.")
+            x_new = x - fx / dfx
+            if abs(x_new - x) < tol:
+                return {"expression": expr, "method": "newton", "root": x_new, "f_root": safe_eval_expr(expr, {"x": x_new}), "solver_iterations": it}
+            x = x_new
+        return {"expression": expr, "method": "newton", "root": x, "f_root": safe_eval_expr(expr, {"x": x}), "solver_iterations": max_iter}
+
+    if method == "secant":
+        x0, x1 = a, b
+        f0 = safe_eval_expr(expr, {"x": x0})
+        f1 = safe_eval_expr(expr, {"x": x1})
+        for it in range(1, max_iter + 1):
+            if abs(f1) < tol or abs(x1 - x0) < tol:
+                return {"expression": expr, "method": "secant", "root": x1, "f_root": f1, "solver_iterations": it}
+            denom = f1 - f0
+            if abs(denom) < 1e-15:
+                raise ToolError("Secant method denominator near zero.")
+            x2 = x1 - f1 * (x1 - x0) / denom
+            x0, f0, x1 = x1, f1, x2
+            f1 = safe_eval_expr(expr, {"x": x1})
+        return {"expression": expr, "method": "secant", "root": x1, "f_root": f1, "solver_iterations": max_iter}
+
     fa = safe_eval_expr(expr, {"x": a})
     fb = safe_eval_expr(expr, {"x": b})
     if fa * fb > 0:
         raise ToolError("f(a) and f(b) must have opposite signs for bisection.")
-    for _ in range(80):
+    for it in range(1, max_iter + 1):
         mid = 0.5 * (a + b)
         fm = safe_eval_expr(expr, {"x": mid})
-        if abs(fm) < 1e-12 or abs(b - a) < 1e-12:
-            return {"expression": expr, "root": mid, "f_root": fm}
+        if abs(fm) < tol or abs(b - a) < tol:
+            return {"expression": expr, "method": "bisection", "root": mid, "f_root": fm, "solver_iterations": it}
         if fa * fm <= 0:
             b, fb = mid, fm
         else:
             a, fa = mid, fm
     mid = 0.5 * (a + b)
-    return {"expression": expr, "root": mid, "f_root": safe_eval_expr(expr, {"x": mid})}
+    return {"expression": expr, "method": "bisection", "root": mid, "f_root": safe_eval_expr(expr, {"x": mid}), "solver_iterations": max_iter}
 
 
 def _calc_numerical_integration(params: dict[str, Any]) -> dict[str, Any]:
     expr = str(params.get("expression", "x^2"))
+    method = str(params.get("method", "simpson")).strip().lower()
     a, b = _f(params, "a", 0.0), _f(params, "b", 1.0)
     n = max(2, int(params.get("intervals", 100)))
+    if method == "trapezoidal":
+        h = (b - a) / n
+        total = 0.5 * (safe_eval_expr(expr, {"x": a}) + safe_eval_expr(expr, {"x": b}))
+        for i in range(1, n):
+            total += safe_eval_expr(expr, {"x": a + i * h})
+        return {"expression": expr, "a": a, "b": b, "intervals": n, "integral": h * total, "method": "trapezoidal"}
     if n % 2 != 0:
         n += 1
     h = (b - a) / n
@@ -134,7 +227,7 @@ def _calc_numerical_integration(params: dict[str, Any]) -> dict[str, Any]:
     for i in range(1, n):
         coeff = 4.0 if i % 2 == 1 else 2.0
         total += coeff * safe_eval_expr(expr, {"x": a + i * h})
-    return {"expression": expr, "a": a, "b": b, "integral": (h / 3.0) * total, "method": "simpson"}
+    return {"expression": expr, "a": a, "b": b, "intervals": n, "integral": (h / 3.0) * total, "method": "simpson"}
 
 
 def _calc_lagrange(params: dict[str, Any]) -> dict[str, Any]:

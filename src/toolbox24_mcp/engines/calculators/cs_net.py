@@ -125,27 +125,178 @@ def _calc_ieee_754(params: dict[str, Any]) -> dict[str, Any]:
 def _calc_password_entropy(params: dict[str, Any]) -> dict[str, Any]:
     pwd = str(params.get("password", ""))
     pool = 0
+    classes: list[str] = []
     if any(c.islower() for c in pwd):
         pool += 26
+        classes.append("lowercase")
     if any(c.isupper() for c in pwd):
         pool += 26
+        classes.append("uppercase")
     if any(c.isdigit() for c in pwd):
         pool += 10
+        classes.append("digits")
     if any(not c.isalnum() for c in pwd):
         pool += 32
-    entropy = len(pwd) * math.log2(pool) if pwd and pool > 0 else 0.0
-    rating = "weak" if entropy < 40 else ("moderate" if entropy < 60 else ("strong" if entropy < 80 else "very_strong"))
-    return {"length": len(pwd), "charset_size": pool, "entropy_bits": round(entropy, 2), "strength": rating}
+        classes.append("symbols")
+    theoretical_bits = len(pwd) * math.log2(pool) if pwd and pool > 0 else 0.0
+    unique_chars = len(set(pwd))
+    has_repeat_run = any(pwd[i] == pwd[i + 1] == pwd[i + 2] for i in range(max(0, len(pwd) - 2)))
+    return {
+        "length": len(pwd),
+        "unique_characters": unique_chars,
+        "character_classes": classes,
+        "charset_size": pool,
+        "theoretical_random_pool_bits": round(theoretical_bits, 2),
+        "has_repeated_run": has_repeat_run,
+        "disclaimer": (
+            "Combinatorial pool bit bound assumes independent uniform random selection; "
+            "it does NOT measure real-world password strength, dictionary resistance, or crack time."
+        ),
+    }
+
+
+_CRON_MACROS: dict[str, str] = {
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+    "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+}
+_MONTH_NAMES = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_DOW_NAMES = {
+    "sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6,
+}
+
+
+def _parse_cron_atom(tok: str, lo: int, hi: int, names: dict[str, int] | None, normalize_dow: bool) -> int:
+    low = tok.strip().lower()
+    if names and low in names:
+        val = names[low]
+    else:
+        if not low.lstrip("+-").isdigit() or low.startswith("+"):
+            raise ToolError(f"Invalid cron token {tok!r}.")
+        val = int(low)
+    if normalize_dow and val == 7:
+        return 0
+    if not (lo <= val <= hi):
+        raise ToolError(f"Cron value {tok!r} out of valid range [{lo}, {hi}].")
+    return val
+
+
+def _parse_cron_field(field: str, lo: int, hi: int, names: dict[str, int] | None = None, normalize_dow: bool = False) -> set[int]:
+    if not field:
+        raise ToolError("Empty cron field.")
+    values: set[int] = set()
+    for part in field.split(","):
+        if not part:
+            raise ToolError(f"Empty list item in cron field {field!r}.")
+        if "/" in part:
+            pieces = part.split("/")
+            if len(pieces) != 2 or not pieces[1].isdigit():
+                raise ToolError(f"Invalid step syntax in cron field {part!r}.")
+            step = int(pieces[1])
+            if step <= 0:
+                raise ToolError(f"Cron step must be > 0 in {part!r}.")
+            base = pieces[0]
+        else:
+            step = 1
+            base = part
+
+        if base == "*":
+            start, end = lo, hi
+        elif "-" in base:
+            bounds = base.split("-")
+            if len(bounds) != 2:
+                raise ToolError(f"Invalid range in cron field {part!r}.")
+            start = _parse_cron_atom(bounds[0], lo, hi, names, normalize_dow)
+            end = _parse_cron_atom(bounds[1], lo, hi, names, normalize_dow)
+            if start > end:
+                raise ToolError(f"Cron range start > end in {part!r}.")
+        else:
+            val = _parse_cron_atom(base, lo, hi, names, normalize_dow)
+            if step > 1:
+                start, end = val, hi
+            else:
+                values.add(val)
+                continue
+        eff_hi = 6 if normalize_dow and end == 7 else end
+        values.update(range(start, eff_hi + 1, step))
+    if not values:
+        raise ToolError(f"Cron field {field!r} produced no valid values.")
+    return values
 
 
 def _calc_cron_expression(params: dict[str, Any]) -> dict[str, Any]:
-    expr = str(params.get("expression", "0 9 * * 1-5")).strip()
-    parts = expr.split()
+    from datetime import datetime, timedelta, timezone
+
+    raw_expr = str(params.get("expression", "0 9 * * 1-5")).strip()
+    expanded = _CRON_MACROS.get(raw_expr.lower(), raw_expr)
+    parts = expanded.split()
     if len(parts) != 5:
-        raise ToolError("Standard cron expression must have 5 space-separated fields: min hour dom month dow.")
+        raise ToolError("Standard cron expression must have 5 space-separated fields: min hour dom month dow (or @daily/@hourly/...).")
+
+    mins = _parse_cron_field(parts[0], 0, 59)
+    hours = _parse_cron_field(parts[1], 0, 23)
+    doms = _parse_cron_field(parts[2], 1, 31)
+    months = _parse_cron_field(parts[3], 1, 12, _MONTH_NAMES)
+    dows = _parse_cron_field(parts[4], 0, 7, _DOW_NAMES, normalize_dow=True)
+
+    dom_restricted = parts[2] != "*"
+    dow_restricted = parts[4] != "*"
+
+    next_count = max(1, min(25, int(params.get("next_runs", 10))))
+    start_after_raw = params.get("start_after_utc")
+    if start_after_raw:
+        cursor = datetime.fromisoformat(str(start_after_raw).replace("Z", "+00:00"))
+        if cursor.tzinfo is None:
+            cursor = cursor.replace(tzinfo=timezone.utc)
+        cursor = cursor.astimezone(timezone.utc).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    else:
+        cursor = datetime.now(timezone.utc).replace(second=0, microsecond=0) + timedelta(minutes=1)
+
+    runs: list[str] = []
+    # Bound search to 4 years (~2.1M min) by stepping month/day quickly
+    limit_dt = cursor + timedelta(days=366 * 4)
+    while cursor <= limit_dt and len(runs) < next_count:
+        if cursor.month not in months:
+            # Advance to 1st of next month
+            if cursor.month == 12:
+                cursor = cursor.replace(year=cursor.year + 1, month=1, day=1, hour=0, minute=0)
+            else:
+                cursor = cursor.replace(month=cursor.month + 1, day=1, hour=0, minute=0)
+            continue
+        cron_dow = (cursor.weekday() + 1) % 7  # Python Mon=0..Sun=6 -> Cron Sun=0..Sat=6
+        dom_ok = cursor.day in doms
+        dow_ok = cron_dow in dows
+        day_ok = (dom_ok or dow_ok) if (dom_restricted and dow_restricted) else (dom_ok and dow_ok)
+        if not day_ok:
+            cursor = (cursor + timedelta(days=1)).replace(hour=0, minute=0)
+            continue
+        if cursor.hour not in hours:
+            cursor = (cursor + timedelta(hours=1)).replace(minute=0)
+            continue
+        if cursor.minute not in mins:
+            cursor += timedelta(minutes=1)
+            continue
+        runs.append(cursor.isoformat().replace("+00:00", "Z"))
+        cursor += timedelta(minutes=1)
+
     names = ["minute", "hour", "day_of_month", "month", "day_of_week"]
     fields = dict(zip(names, parts, strict=True))
-    return {"expression": expr, "fields": fields, "valid": True}
+    desc = f"At minute(s) {parts[0]}, hour(s) {parts[1]}, day-of-month {parts[2]}, month {parts[3]}, day-of-week {parts[4]} (UTC)."
+    return {
+        "expression": raw_expr,
+        "normalized_expression": expanded,
+        "fields": fields,
+        "valid": True,
+        "description": desc,
+        "next_runs_utc": runs,
+    }
 
 
 def _calc_css_unit(params: dict[str, Any]) -> dict[str, Any]:

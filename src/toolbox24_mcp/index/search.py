@@ -20,17 +20,97 @@ if TYPE_CHECKING:
 
 _PAIR_QUERY_RE = re.compile(r"^\s*(.+?)\s+(?:to|->|into|in)\s+(.+?)\s*$", re.IGNORECASE)
 _FTS_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
-_FTS_STOPWORDS: frozenset[str] = frozenset({"to", "in", "into", "from", "of", "the", "a", "an"})
+_PURE_NUM_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_FTS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "to",
+        "in",
+        "into",
+        "from",
+        "of",
+        "the",
+        "a",
+        "an",
+        "with",
+        "and",
+        "or",
+        "for",
+        "by",
+        "on",
+        "is",
+        "are",
+        "at",
+        "as",
+        "what",
+        "how",
+        "calculate",
+        "compute",
+        "find",
+        "convert",
+        "get",
+        "generated",
+        "using",
+        "between",
+    }
+)
+
+# Domain synonym & intent aliases for semantic / natural-language discovery
+_SEMANTIC_ALIASES: dict[str, tuple[str, ...]] = {
+    "hydraulic": ("pressure_hydraulic_force", "darcy-weisbach-drop", "reynolds-number-calculator"),
+    "cylinder": ("pressure_hydraulic_force",),
+    "bore": ("pressure_hydraulic_force", "pipe-schedule-lookup"),
+    "piston": ("pressure_hydraulic_force",),
+    "reynolds": ("reynolds-number-calculator", "darcy-weisbach-drop"),
+    "turbulent": ("reynolds-number-calculator", "darcy-weisbach-drop"),
+    "laminar": ("reynolds-number-calculator", "darcy-weisbach-drop"),
+    "head loss": ("darcy-weisbach-drop",),
+    "pipe": ("darcy-weisbach-drop", "pipe-schedule-lookup", "reynolds-number-calculator"),
+    "steam": ("fluid-properties-lookup",),
+    "iapws": ("fluid-properties-lookup",),
+    "wet bulb": ("psychrometric-moist-air-calculator",),
+    "dew point": ("psychrometric-moist-air-calculator",),
+    "humidity": ("psychrometric-moist-air-calculator",),
+    "lmtd": ("heat-exchanger-lmtd-calculator",),
+    "heat exchanger": ("heat-exchanger-lmtd-calculator",),
+    "mach": ("isentropic-compressible-flow-calculator",),
+    "compressible": ("isentropic-compressible-flow-calculator",),
+    "awg": ("awg-ampacity-lookup", "wire-voltage-drop-calculator"),
+    "voltage drop": ("wire-voltage-drop-calculator", "awg-ampacity-lookup"),
+    "ohms": ("ohms-law-calculator",),
+    "ohm": ("ohms-law-calculator",),
+    "wavelength": ("frequency_em_wavelength", "optical-dispersion-lookup"),
+    "sellmeier": ("optical-dispersion-lookup",),
+    "refractive": ("optical-dispersion-lookup",),
+    "codata": ("codata-iaea-constants",),
+    "nuclide": ("codata-iaea-constants",),
+    "half life": ("codata-iaea-constants",),
+    "torque": ("angular_acceleration_torque", "torque_power_rpm"),
+    "heat flux": ("thermal_conductivity_heat_flux",),
+    "capacitor": ("capacitance_charge_voltage",),
+    "stored charge": ("capacitance_charge_voltage",),
+    "arrhenius": ("arrhenius-equation-calculator",),
+    "planck": ("blackbody-radiation-calculator", "codata-iaea-constants"),
+    "stefan": ("blackbody-radiation-calculator",),
+    "wien": ("blackbody-radiation-calculator",),
+}
+
+
+def _extract_concept_tokens(raw_query: str) -> list[str]:
+    """Extract normalized non-stopword concept tokens; drop pure numbers when concepts exist."""
+    tokens = _FTS_TOKEN_RE.findall(raw_query)
+    if not tokens:
+        return []
+    filtered = [t for t in tokens if t.lower() not in _FTS_STOPWORDS]
+    effective = filtered if filtered else tokens
+    non_numeric = [t for t in effective if not _PURE_NUM_RE.match(t)]
+    return non_numeric if non_numeric else effective
 
 
 def _build_fts_queries(raw_query: str) -> tuple[str, str]:
     """Sanitize a free-text query into safe FTS5 (AND, OR) MATCH expressions."""
-    tokens = _FTS_TOKEN_RE.findall(raw_query)
-    if not tokens:
+    effective = _extract_concept_tokens(raw_query)
+    if not effective:
         return "", ""
-
-    filtered = [t for t in tokens if t.lower() not in _FTS_STOPWORDS]
-    effective = filtered if filtered else tokens
 
     parts: list[str] = []
     for tok in effective:
@@ -43,6 +123,15 @@ def _build_fts_queries(raw_query: str) -> tuple[str, str]:
     and_expr = " ".join(parts)
     or_expr = " OR ".join(parts) if len(parts) > 1 else ""
     return and_expr, or_expr
+
+
+def _bm25_to_score(raw_bm25: float | None, *, base: float = 0.72) -> float:
+    """Convert SQLite FTS5 negative BM25 rank into a bounded (0, 1) score."""
+    if raw_bm25 is None:
+        return base
+    mag = abs(float(raw_bm25))
+    # Monotonic saturation: mag=0 -> base*0.65, mag=10 -> ~0.88, mag=30 -> ~0.95
+    return min(0.96, base * 0.65 + (1.0 - base * 0.65) * (mag / (mag + 6.0)))
 
 
 def _row_to_category(row: sqlite3.Row) -> dict[str, Any]:
@@ -66,6 +155,8 @@ def _row_to_unit(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _row_to_tool(row: sqlite3.Row) -> dict[str, Any]:
+    from toolbox24_mcp.engines.schema_validator import enrich_tool_input_schema
+
     data = dict(row)
     data["requires_network"] = bool(data.get("requires_network", 0))
     for src_key, dst_key in (("input_schema_json", "input_schema"), ("example_json", "example")):
@@ -77,6 +168,13 @@ def _row_to_tool(row: sqlite3.Row) -> dict[str, Any]:
                 data[dst_key] = {}
         else:
             data[dst_key] = {}
+    data["input_schema"] = enrich_tool_input_schema(
+        str(data.get("tool_id") or ""),
+        str(data.get("tool_type") or ""),
+        str(data.get("category_slug") or ""),
+        bool(data["requires_network"]),
+        data["input_schema"],
+    )
     return data
 
 
@@ -851,10 +949,13 @@ class CatalogIndex:
         limit: int = 10,
         offset: int = 0,
         include_inactive: bool = False,
+        search_mode: Literal["auto", "exact", "keyword", "semantic"] = "auto",
+        min_score: float = 0.0,
     ) -> dict[str, Any]:
         """Search or browse tools, bridges, calculators, utilities, and 139k+ unit routes with pagination."""
         from toolbox24_mcp.config import PACKS
 
+        mode = search_mode if search_mode in ("auto", "exact", "keyword", "semantic") else "auto"
         limit_clamped = max(1, min(int(limit), 25))
         offset_clamped = max(0, int(offset))
         active_set = frozenset(active_categories) if active_categories is not None else None
@@ -867,6 +968,7 @@ class CatalogIndex:
             if pack_key not in PACKS:
                 return {
                     "query": query,
+                    "search_mode": mode,
                     "total": 0,
                     "offset": offset_clamped,
                     "limit": limit_clamped,
@@ -886,6 +988,7 @@ class CatalogIndex:
             if cat is None:
                 return {
                     "query": query,
+                    "search_mode": mode,
                     "total": 0,
                     "offset": offset_clamped,
                     "limit": limit_clamped,
@@ -927,6 +1030,7 @@ class CatalogIndex:
             if not candidate_cats:
                 return {
                     "query": "",
+                    "search_mode": mode,
                     "total": 0,
                     "offset": offset_clamped,
                     "limit": limit_clamped,
@@ -1003,6 +1107,7 @@ class CatalogIndex:
             has_more = (offset_clamped + len(combined)) < grand_total
             return {
                 "query": "",
+                "search_mode": mode,
                 "total": grand_total,
                 "offset": offset_clamped,
                 "limit": limit_clamped,
@@ -1092,10 +1197,14 @@ class CatalogIndex:
                             )
 
         if resolved_exact_pair and results:
+            for item in results:
+                item.setdefault("relevance_score", 1.0)
+                item.setdefault("match_reason", "exact_pair")
             page = results[offset_clamped : offset_clamped + limit_clamped]
             has_more = (offset_clamped + len(page)) < len(results)
             return {
                 "query": query,
+                "search_mode": mode,
                 "total": len(results),
                 "offset": offset_clamped,
                 "limit": limit_clamped,
@@ -1107,11 +1216,135 @@ class CatalogIndex:
                 "inactive_matches": inactive_matches,
             }
 
+        # Helper to store/merge scored candidates keeping the highest relevance per unique key
+        scored_map: dict[str, dict[str, Any]] = {}
+        tier_map: dict[str, int] = {}
+
+        def _upsert_candidate(key: str, entry: dict[str, Any], *, tier: int = 2) -> None:
+            score = float(entry.get("relevance_score", 0.0))
+            prev = scored_map.get(key)
+            if prev is None or score > float(prev.get("relevance_score", 0.0)):
+                scored_map[key] = entry
+                tier_map[key] = tier
+
+        def _tool_row_to_entry(
+            r: sqlite3.Row,
+            *,
+            is_active_cat: bool,
+            score: float,
+            reason: str,
+        ) -> dict[str, Any]:
+            return {
+                "tool_id": str(r["tool_id"]),
+                "execute_via": "execute_tool",
+                "result_type": str(r["tool_type"]),
+                "tool_type": str(r["tool_type"]),
+                "name": str(r["name"]),
+                "category_slug": str(r["category_slug"]),
+                "sub_category": r["sub_category"],
+                "short_desc": str(r["short_desc"]),
+                "formula": r["formula"],
+                "iso_standard": r["iso_standard"],
+                "canonical_url": str(r["canonical_url"]),
+                "is_active": is_active_cat,
+                "relevance_score": round(min(1.0, max(0.0, score)), 4),
+                "match_reason": reason,
+            }
+
+        def _passes_tool_filters(r: sqlite3.Row) -> tuple[bool, bool]:
+            c_slug = str(r["category_slug"])
+            if cat_filter is not None and c_slug != cat_filter:
+                return False, False
+            if tool_type is not None and str(r["tool_type"]) != tool_type:
+                return False, False
+            if sub_filter is not None:
+                sub_val = str(r["sub_category"] or "").lower().replace("-", "_")
+                if sub_val != sub_filter:
+                    return False, False
+            if not _is_cat_in_pack(c_slug):
+                return False, False
+            if not _is_cat_visible(c_slug):
+                return False, True
+            return True, False
+
+        q_lower = clean_query.lower()
+        q_slug = q_lower.replace("_", "-").replace(" ", "-")
+        concept_tokens = _extract_concept_tokens(clean_query)
+        concept_lower = [t.lower() for t in concept_tokens]
+
+        # 2a. Exact tool_id / slug / bridge:<id> / exact name match
+        if tool_type in (None, "calculator", "utility", "bridge"):
+            exact_rows = self._fetchall(
+                """
+                SELECT tool_id, slug, name, category_slug, sub_category,
+                       tool_type, short_desc, formula, iso_standard,
+                       canonical_url, search_tier
+                FROM tools
+                WHERE LOWER(tool_id) IN (?, ?, ?)
+                   OR LOWER(slug) IN (?, ?)
+                   OR LOWER(name) = ?
+                LIMIT 10
+                """,
+                (q_lower, q_slug, f"bridge:{q_lower.removeprefix('bridge:').replace('-', '_')}", q_lower, q_slug, q_lower),
+            )
+            for r in exact_rows:
+                ok, was_inactive = _passes_tool_filters(r)
+                if was_inactive:
+                    inactive_matches += 1
+                    continue
+                if not ok:
+                    continue
+                tid = str(r["tool_id"])
+                is_id_hit = q_lower in (tid.lower(), str(r["slug"]).lower(), tid.lower().removeprefix("bridge:"))
+                _upsert_candidate(
+                    tid,
+                    _tool_row_to_entry(
+                        r,
+                        is_active_cat=(active_set is None or str(r["category_slug"]) in active_set),
+                        score=1.0 if is_id_hit else 0.96,
+                        reason="exact_id" if is_id_hit else "exact_name",
+                    ),
+                    tier=int(r["search_tier"] or 1),
+                )
+
+        # Exact converter:<slug> or exact category / unit symbol lookup in exact mode
+        if tool_type in (None, "converter") and sub_filter is None:
+            exact_cat = self.get_category(clean_query.removeprefix("converter:"))
+            if exact_cat is not None and (tool_type != "converter" or exact_cat["kind"] == "converter"):
+                c_slug = str(exact_cat["slug"])
+                if (cat_filter is None or c_slug == cat_filter) and _is_cat_in_pack(c_slug):
+                    if not _is_cat_visible(c_slug):
+                        inactive_matches += 1
+                    else:
+                        _upsert_candidate(
+                            f"converter:{c_slug}",
+                            {
+                                "tool_id": f"converter:{c_slug}",
+                                "execute_via": "convert_units",
+                                "result_type": "category",
+                                "tool_type": "converter" if exact_cat["kind"] == "converter" else str(exact_cat["kind"]),
+                                "name": str(exact_cat["name"]),
+                                "category_slug": c_slug,
+                                "discipline_group": str(exact_cat["discipline_group"]),
+                                "coherent_si_unit": exact_cat["coherent_si_unit"],
+                                "unit_count": int(exact_cat["unit_count"]),
+                                "short_desc": exact_cat["description"] or f"{exact_cat['name']} unit converter ({exact_cat['unit_count']} units)",
+                                "canonical_url": f"https://www.toolbox24.org/{c_slug}",
+                                "is_active": active_set is None or c_slug in active_set,
+                                "relevance_score": 0.98,
+                                "match_reason": "exact_category",
+                            },
+                            tier=1,
+                        )
+
         and_expr, or_expr = _build_fts_queries(clean_query)
         fetch_cap = max(50, (offset_clamped + limit_clamped) * 4)
 
-        # 2. Search tools_fts (calculators, utilities, bridges)
-        if tool_type in (None, "calculator", "utility", "bridge") and and_expr:
+        has_and_hits = False
+        deferred_tool_or: list[sqlite3.Row] = []
+
+        # 2b. Search tools_fts (calculators, utilities, bridges) with weighted BM25
+        if mode != "exact" and tool_type in (None, "calculator", "utility", "bridge") and and_expr:
             where_clauses = ["tools_fts MATCH ?"]
             extra_params: list[Any] = []
             if cat_filter is not None:
@@ -1128,18 +1361,208 @@ class CatalogIndex:
                 SELECT t.tool_id, t.slug, t.name, t.category_slug, t.sub_category,
                        t.tool_type, t.short_desc, t.formula, t.iso_standard,
                        t.canonical_url, t.requires_extra, t.requires_network, t.search_tier,
-                       bm25(tools_fts) AS rank
+                       bm25(tools_fts, 8.0, 2.0, 1.0, 6.0, 2.5, 4.0) AS rank
                 FROM tools_fts
                 JOIN tools t ON t.tool_id = tools_fts.tool_id
                 WHERE {' AND '.join(where_clauses)}
-                ORDER BY t.search_tier ASC, rank ASC
+                ORDER BY rank ASC, t.search_tier ASC
                 LIMIT ?
             """
             rows = self._safe_fts_fetchall(sql, and_expr, (*extra_params, fetch_cap))
-            if not rows and or_expr:
-                rows = self._safe_fts_fetchall(sql, or_expr, (*extra_params, fetch_cap))
+            if rows:
+                has_and_hits = True
+            elif or_expr:
+                deferred_tool_or = self._safe_fts_fetchall(sql, or_expr, (*extra_params, fetch_cap))
 
             for r in rows:
+                ok, was_inactive = _passes_tool_filters(r)
+                if was_inactive:
+                    inactive_matches += 1
+                    continue
+                if not ok:
+                    continue
+                tid = str(r["tool_id"])
+                score = _bm25_to_score(r["rank"], base=0.78)
+                formula_str = str(r["formula"] or "").lower()
+                name_str = str(r["name"] or "").lower()
+                reason = "fts_and"
+                if q_lower in name_str:
+                    score = min(0.98, score + 0.08)
+                if formula_str and any(tok in formula_str for tok in concept_lower if len(tok) >= 2):
+                    score = min(0.97, score + 0.05)
+                    reason = "formula_match"
+                _upsert_candidate(
+                    tid,
+                    _tool_row_to_entry(
+                        r,
+                        is_active_cat=(active_set is None or str(r["category_slug"]) in active_set),
+                        score=score,
+                        reason=reason,
+                    ),
+                    tier=int(r["search_tier"] or 2),
+                )
+
+        # 2c. Semantic alias & formula-aware overlap (bridges + calculators)
+        if mode in ("auto", "semantic") and tool_type in (None, "calculator", "utility", "bridge") and concept_lower:
+            alias_targets: set[str] = set()
+            for phrase, targets in _SEMANTIC_ALIASES.items():
+                if phrase in q_lower or any(tok == phrase for tok in concept_lower):
+                    alias_targets.update(targets)
+
+            need_semantic_scan = mode == "semantic" or bool(alias_targets) or (len(concept_lower) >= 3 and len(scored_map) < 3)
+            if need_semantic_scan:
+                sem_where = []
+                sem_params: list[Any] = []
+                if cat_filter is not None:
+                    sem_where.append("category_slug = ?")
+                    sem_params.append(cat_filter)
+                if tool_type is not None:
+                    sem_where.append("tool_type = ?")
+                    sem_params.append(tool_type)
+                if sub_filter is not None:
+                    sem_where.append("LOWER(REPLACE(COALESCE(sub_category, ''), '-', '_')) = ?")
+                    sem_params.append(sub_filter)
+                where_sql = f"WHERE {' AND '.join(sem_where)}" if sem_where else ""
+                cand_rows = self._fetchall(
+                    f"""
+                    SELECT tool_id, slug, name, category_slug, sub_category,
+                           tool_type, short_desc, formula, iso_standard,
+                           canonical_url, search_tier, keywords
+                    FROM tools
+                    {where_sql}
+                    """,
+                    tuple(sem_params),
+                )
+                for r in cand_rows:
+                    ok, was_inactive = _passes_tool_filters(r)
+                    if was_inactive:
+                        inactive_matches += 1
+                        continue
+                    if not ok:
+                        continue
+                    tid = str(r["tool_id"])
+                    bare_tid = tid.removeprefix("bridge:")
+                    haystack = " ".join(
+                        [
+                            tid.lower(),
+                            str(r["name"] or "").lower(),
+                            str(r["short_desc"] or "").lower(),
+                            str(r["formula"] or "").lower(),
+                            str(r["keywords"] or "").lower(),
+                        ]
+                    )
+                    matched_toks = sum(1 for tok in concept_lower if tok in haystack)
+                    is_alias_hit = tid in alias_targets or bare_tid in alias_targets
+                    formula_hit = bool(r["formula"]) and any(
+                        tok in str(r["formula"]).lower() for tok in concept_lower if len(tok) >= 2
+                    )
+                    if not is_alias_hit and matched_toks < min(2, len(concept_lower)) and not formula_hit:
+                        continue
+                    overlap_ratio = matched_toks / max(1, len(concept_lower))
+                    sem_score = 0.45 + 0.35 * overlap_ratio
+                    if is_alias_hit:
+                        sem_score += 0.22
+                    if str(r["tool_type"]) == "bridge" and matched_toks >= 2:
+                        sem_score += 0.06
+                    if formula_hit:
+                        sem_score += 0.08
+                    reason = "semantic_alias" if is_alias_hit else ("formula_match" if formula_hit else "semantic_overlap")
+                    _upsert_candidate(
+                        tid,
+                        _tool_row_to_entry(
+                            r,
+                            is_active_cat=(active_set is None or str(r["category_slug"]) in active_set),
+                            score=min(0.95, sem_score),
+                            reason=reason,
+                        ),
+                        tier=int(r["search_tier"] or 2),
+                    )
+
+        # 3. Search categories_fts & units_fts for converters/units
+        deferred_cat_or: list[sqlite3.Row] = []
+        deferred_unit_or: list[sqlite3.Row] = []
+
+        if mode != "exact" and tool_type in (None, "converter") and sub_filter is None and and_expr:
+            cat_where = ["categories_fts MATCH ?"]
+            cat_params: list[Any] = []
+            if cat_filter is not None:
+                cat_where.append("c.slug = ?")
+                cat_params.append(cat_filter)
+            if tool_type == "converter":
+                cat_where.append("c.kind = 'converter'")
+
+            cat_sql = f"""
+                SELECT c.slug, c.name, c.discipline_group, c.kind, c.coherent_si_unit,
+                       c.isq_dimension, c.governing_law, c.description, c.unit_count,
+                       bm25(categories_fts, 6.0, 1.5, 5.0, 2.0, 4.0, 2.0) AS rank
+                FROM categories_fts
+                JOIN categories c ON c.slug = categories_fts.slug
+                WHERE {' AND '.join(cat_where)}
+                ORDER BY rank ASC
+                LIMIT ?
+            """
+            cat_rows = self._safe_fts_fetchall(cat_sql, and_expr, (*cat_params, fetch_cap))
+            if cat_rows:
+                has_and_hits = True
+            elif or_expr:
+                deferred_cat_or = self._safe_fts_fetchall(cat_sql, or_expr, (*cat_params, fetch_cap))
+
+            for r in cat_rows:
+                c_slug = str(r["slug"])
+                if not _is_cat_in_pack(c_slug):
+                    continue
+                is_active_cat = active_set is None or c_slug in active_set
+                if not _is_cat_visible(c_slug):
+                    inactive_matches += 1
+                    continue
+                conv_tid = f"converter:{c_slug}"
+                score = _bm25_to_score(r["rank"], base=0.72)
+                if q_lower == str(r["name"]).lower() or q_lower == c_slug:
+                    score = min(0.97, score + 0.12)
+                _upsert_candidate(
+                    conv_tid,
+                    {
+                        "tool_id": conv_tid,
+                        "execute_via": "convert_units",
+                        "result_type": "category",
+                        "tool_type": "converter" if r["kind"] == "converter" else str(r["kind"]),
+                        "name": str(r["name"]),
+                        "category_slug": c_slug,
+                        "discipline_group": str(r["discipline_group"]),
+                        "coherent_si_unit": r["coherent_si_unit"],
+                        "unit_count": int(r["unit_count"]),
+                        "short_desc": r["description"] or f"{r['name']} unit converter ({r['unit_count']} units)",
+                        "canonical_url": f"https://www.toolbox24.org/{c_slug}",
+                        "is_active": is_active_cat,
+                        "relevance_score": round(score, 4),
+                        "match_reason": "fts_and",
+                    },
+                    tier=2,
+                )
+
+            unit_where = ["units_fts MATCH ?"]
+            unit_params: list[Any] = []
+            if cat_filter is not None:
+                unit_where.append("u.category_slug = ?")
+                unit_params.append(cat_filter)
+
+            unit_sql = f"""
+                SELECT u.category_slug, u.unit_key, u.slug, u.name, u.symbol, u.conversion_type,
+                       bm25(units_fts, 1.5, 4.0, 5.0, 6.0, 4.0) AS rank
+                FROM units_fts
+                JOIN units u ON u.category_slug = units_fts.category_slug
+                            AND u.unit_key = units_fts.unit_key
+                WHERE {' AND '.join(unit_where)}
+                ORDER BY rank ASC
+                LIMIT ?
+            """
+            unit_rows = self._safe_fts_fetchall(unit_sql, and_expr, (*unit_params, fetch_cap))
+            if unit_rows:
+                has_and_hits = True
+            elif or_expr:
+                deferred_unit_or = self._safe_fts_fetchall(unit_sql, or_expr, (*unit_params, fetch_cap))
+
+            for r in unit_rows:
                 c_slug = str(r["category_slug"])
                 if not _is_cat_in_pack(c_slug):
                     continue
@@ -1147,180 +1570,190 @@ class CatalogIndex:
                 if not _is_cat_visible(c_slug):
                     inactive_matches += 1
                     continue
-                tid = str(r["tool_id"])
-                if tid in seen_ids:
-                    continue
-                seen_ids.add(tid)
-                results.append(
+                conv_tid = f"converter:{c_slug}"
+                score = _bm25_to_score(r["rank"], base=0.70)
+                if q_lower in (str(r["symbol"]).lower(), str(r["name"]).lower(), str(r["unit_key"]).lower()):
+                    score = min(0.95, score + 0.14)
+                _upsert_candidate(
+                    conv_tid,
                     {
-                        "tool_id": tid,
-                        "execute_via": "execute_tool",
-                        "result_type": str(r["tool_type"]),
-                        "tool_type": str(r["tool_type"]),
-                        "name": str(r["name"]),
-                        "category_slug": c_slug,
-                        "sub_category": r["sub_category"],
-                        "short_desc": str(r["short_desc"]),
-                        "formula": r["formula"],
-                        "iso_standard": r["iso_standard"],
-                        "canonical_url": str(r["canonical_url"]),
-                        "is_active": is_active_cat,
-                    }
-                )
-
-        # 3. Search categories_fts & units_fts for converters/units
-        if tool_type in (None, "converter") and sub_filter is None:
-            if and_expr:
-                cat_where = ["categories_fts MATCH ?"]
-                cat_params: list[Any] = []
-                if cat_filter is not None:
-                    cat_where.append("c.slug = ?")
-                    cat_params.append(cat_filter)
-                if tool_type == "converter":
-                    cat_where.append("c.kind = 'converter'")
-
-                cat_sql = f"""
-                    SELECT c.slug, c.name, c.discipline_group, c.kind, c.coherent_si_unit,
-                           c.isq_dimension, c.governing_law, c.description, c.unit_count,
-                           bm25(categories_fts) AS rank
-                    FROM categories_fts
-                    JOIN categories c ON c.slug = categories_fts.slug
-                    WHERE {' AND '.join(cat_where)}
-                    ORDER BY rank ASC
-                    LIMIT ?
-                """
-                cat_rows = self._safe_fts_fetchall(cat_sql, and_expr, (*cat_params, fetch_cap))
-                if not cat_rows and or_expr:
-                    cat_rows = self._safe_fts_fetchall(cat_sql, or_expr, (*cat_params, fetch_cap))
-
-                # Track converter:<slug> slots and their best BM25 rank (lower/more negative = better)
-                conv_slot_by_cat: dict[str, tuple[int, float]] = {}
-
-                for r in cat_rows:
-                    c_slug = str(r["slug"])
-                    if not _is_cat_in_pack(c_slug):
-                        continue
-                    is_active_cat = active_set is None or c_slug in active_set
-                    if not _is_cat_visible(c_slug):
-                        inactive_matches += 1
-                        continue
-                    conv_tid = f"converter:{c_slug}"
-                    if conv_tid in seen_ids:
-                        continue
-                    seen_ids.add(conv_tid)
-                    cat_rank = float(r["rank"]) if r["rank"] is not None else 0.0
-                    conv_slot_by_cat[c_slug] = (len(results), cat_rank)
-                    results.append(
-                        {
-                            "tool_id": conv_tid,
-                            "execute_via": "convert_units",
-                            "result_type": "category",
-                            "tool_type": "converter" if r["kind"] == "converter" else str(r["kind"]),
-                            "name": str(r["name"]),
-                            "category_slug": c_slug,
-                            "discipline_group": str(r["discipline_group"]),
-                            "coherent_si_unit": r["coherent_si_unit"],
-                            "unit_count": int(r["unit_count"]),
-                            "short_desc": r["description"] or f"{r['name']} unit converter ({r['unit_count']} units)",
-                            "canonical_url": f"https://www.toolbox24.org/{c_slug}",
-                            "is_active": is_active_cat,
-                        }
-                    )
-
-                unit_where = ["units_fts MATCH ?"]
-                unit_params: list[Any] = []
-                if cat_filter is not None:
-                    unit_where.append("u.category_slug = ?")
-                    unit_params.append(cat_filter)
-
-                unit_sql = f"""
-                    SELECT u.category_slug, u.unit_key, u.slug, u.name, u.symbol, u.conversion_type,
-                           bm25(units_fts) AS rank
-                    FROM units_fts
-                    JOIN units u ON u.category_slug = units_fts.category_slug
-                                AND u.unit_key = units_fts.unit_key
-                    WHERE {' AND '.join(unit_where)}
-                    ORDER BY rank ASC
-                    LIMIT ?
-                """
-                unit_rows = self._safe_fts_fetchall(unit_sql, and_expr, (*unit_params, fetch_cap))
-                if not unit_rows and or_expr:
-                    unit_rows = self._safe_fts_fetchall(unit_sql, or_expr, (*unit_params, fetch_cap))
-
-                for r in unit_rows:
-                    c_slug = str(r["category_slug"])
-                    if not _is_cat_in_pack(c_slug):
-                        continue
-                    is_active_cat = active_set is None or c_slug in active_set
-                    if not _is_cat_visible(c_slug):
-                        inactive_matches += 1
-                        continue
-                    u_key = str(r["unit_key"])
-                    conv_tid = f"converter:{c_slug}"
-                    unit_rank = float(r["rank"]) if r["rank"] is not None else 0.0
-                    unit_entry = {
                         "tool_id": conv_tid,
                         "execute_via": "convert_units",
                         "result_type": "unit",
                         "tool_type": "converter",
                         "name": f"{r['name']} ({r['symbol']})",
                         "category_slug": c_slug,
-                        "unit_key": u_key,
+                        "unit_key": str(r["unit_key"]),
                         "symbol": str(r["symbol"]),
                         "short_desc": f"Unit {r['name']} [{r['symbol']}] in {c_slug}",
                         "canonical_url": f"https://www.toolbox24.org/{c_slug}",
                         "is_active": is_active_cat,
-                    }
-                    if conv_tid in seen_ids:
-                        slot = conv_slot_by_cat.get(c_slug)
-                        if slot is not None:
-                            slot_idx, prev_rank = slot
-                            if unit_rank < prev_rank:
-                                results[slot_idx] = unit_entry
-                                conv_slot_by_cat[c_slug] = (slot_idx, unit_rank)
-                            elif "unit_key" not in results[slot_idx]:
-                                results[slot_idx]["unit_key"] = u_key
-                                results[slot_idx]["symbol"] = str(r["symbol"])
-                        continue
-                    seen_ids.add(conv_tid)
-                    conv_slot_by_cat[c_slug] = (len(results), unit_rank)
-                    results.append(unit_entry)
+                        "relevance_score": round(score, 4),
+                        "match_reason": "fts_and",
+                    },
+                    tier=2,
+                )
 
-            # Fallback for non-alphanumeric symbol tokens (e.g., "°", "Ω", "€") when FTS yields nothing
-            if not results and clean_query:
-                for u in self.resolve_unit_token(clean_query, category_slug=cat_filter):
-                    c_slug = u["category_slug"]
-                    if not _is_cat_in_pack(c_slug):
-                        continue
-                    is_active_cat = active_set is None or c_slug in active_set
-                    if not _is_cat_visible(c_slug):
-                        inactive_matches += 1
-                        continue
-                    conv_tid = f"converter:{c_slug}"
-                    if conv_tid in seen_ids:
-                        continue
-                    seen_ids.add(conv_tid)
-                    results.append(
-                        {
-                            "tool_id": conv_tid,
-                            "execute_via": "convert_units",
-                            "result_type": "unit",
-                            "tool_type": "converter",
-                            "name": f"{u['name']} ({u['symbol']})",
-                            "category_slug": c_slug,
-                            "unit_key": u["unit_key"],
-                            "symbol": u["symbol"],
-                            "short_desc": f"Unit {u['name']} [{u['symbol']}] in {c_slug}",
-                            "canonical_url": f"https://www.toolbox24.org/{c_slug}",
-                            "is_active": is_active_cat,
-                        }
-                    )
+        # 3b. Exact unit-token match within OR unit candidates (e.g. 'darcy weisbach pipe' -> Darcy unit)
+        if mode in ("auto", "semantic") and tool_type in (None, "converter") and sub_filter is None and deferred_unit_or:
+            concept_set = set(concept_lower)
+            for r in deferred_unit_or:
+                u_name_l = str(r["name"] or "").lower()
+                u_key_l = str(r["unit_key"] or "").lower()
+                if u_name_l not in concept_set and u_key_l not in concept_set:
+                    continue
+                c_slug = str(r["category_slug"])
+                if not _is_cat_in_pack(c_slug):
+                    continue
+                is_active_cat = active_set is None or c_slug in active_set
+                if not _is_cat_visible(c_slug):
+                    inactive_matches += 1
+                    continue
+                conv_tid = f"converter:{c_slug}"
+                _upsert_candidate(
+                    conv_tid,
+                    {
+                        "tool_id": conv_tid,
+                        "execute_via": "convert_units",
+                        "result_type": "unit",
+                        "tool_type": "converter",
+                        "name": f"{r['name']} ({r['symbol']})",
+                        "category_slug": c_slug,
+                        "unit_key": str(r["unit_key"]),
+                        "symbol": str(r["symbol"]),
+                        "short_desc": f"Unit {r['name']} [{r['symbol']}] in {c_slug}",
+                        "canonical_url": f"https://www.toolbox24.org/{c_slug}",
+                        "is_active": is_active_cat,
+                        "relevance_score": round(_bm25_to_score(r["rank"], base=0.58), 4),
+                        "match_reason": "unit_token",
+                    },
+                    tier=3,
+                )
+
+        # 3c. Gated OR fallback: only in keyword mode or when zero strong hits exist
+        allow_or_fallback = (mode == "keyword") or (mode in ("auto", "semantic") and not has_and_hits and not scored_map)
+        if allow_or_fallback and mode != "exact":
+            for r in deferred_tool_or:
+                ok, was_inactive = _passes_tool_filters(r)
+                if was_inactive:
+                    inactive_matches += 1
+                    continue
+                if not ok:
+                    continue
+                tid = str(r["tool_id"])
+                _upsert_candidate(
+                    tid,
+                    _tool_row_to_entry(
+                        r,
+                        is_active_cat=(active_set is None or str(r["category_slug"]) in active_set),
+                        score=_bm25_to_score(r["rank"], base=0.45),
+                        reason="fts_or",
+                    ),
+                    tier=int(r["search_tier"] or 3),
+                )
+            for r in deferred_cat_or:
+                c_slug = str(r["slug"])
+                if not _is_cat_in_pack(c_slug):
+                    continue
+                is_active_cat = active_set is None or c_slug in active_set
+                if not _is_cat_visible(c_slug):
+                    inactive_matches += 1
+                    continue
+                conv_tid = f"converter:{c_slug}"
+                _upsert_candidate(
+                    conv_tid,
+                    {
+                        "tool_id": conv_tid,
+                        "execute_via": "convert_units",
+                        "result_type": "category",
+                        "tool_type": "converter" if r["kind"] == "converter" else str(r["kind"]),
+                        "name": str(r["name"]),
+                        "category_slug": c_slug,
+                        "discipline_group": str(r["discipline_group"]),
+                        "coherent_si_unit": r["coherent_si_unit"],
+                        "unit_count": int(r["unit_count"]),
+                        "short_desc": r["description"] or f"{r['name']} unit converter ({r['unit_count']} units)",
+                        "canonical_url": f"https://www.toolbox24.org/{c_slug}",
+                        "is_active": is_active_cat,
+                        "relevance_score": round(_bm25_to_score(r["rank"], base=0.40), 4),
+                        "match_reason": "fts_or",
+                    },
+                    tier=3,
+                )
+            for r in deferred_unit_or:
+                c_slug = str(r["category_slug"])
+                if not _is_cat_in_pack(c_slug):
+                    continue
+                is_active_cat = active_set is None or c_slug in active_set
+                if not _is_cat_visible(c_slug):
+                    inactive_matches += 1
+                    continue
+                conv_tid = f"converter:{c_slug}"
+                _upsert_candidate(
+                    conv_tid,
+                    {
+                        "tool_id": conv_tid,
+                        "execute_via": "convert_units",
+                        "result_type": "unit",
+                        "tool_type": "converter",
+                        "name": f"{r['name']} ({r['symbol']})",
+                        "category_slug": c_slug,
+                        "unit_key": str(r["unit_key"]),
+                        "symbol": str(r["symbol"]),
+                        "short_desc": f"Unit {r['name']} [{r['symbol']}] in {c_slug}",
+                        "canonical_url": f"https://www.toolbox24.org/{c_slug}",
+                        "is_active": is_active_cat,
+                        "relevance_score": round(_bm25_to_score(r["rank"], base=0.38), 4),
+                        "match_reason": "fts_or",
+                    },
+                    tier=3,
+                )
+
+        # 3c. Fallback for non-alphanumeric symbol tokens (e.g., "°", "Ω", "€") or exact symbol match
+        if tool_type in (None, "converter") and sub_filter is None and not scored_map and clean_query:
+            for u in self.resolve_unit_token(clean_query, category_slug=cat_filter):
+                c_slug = u["category_slug"]
+                if not _is_cat_in_pack(c_slug):
+                    continue
+                is_active_cat = active_set is None or c_slug in active_set
+                if not _is_cat_visible(c_slug):
+                    inactive_matches += 1
+                    continue
+                conv_tid = f"converter:{c_slug}"
+                _upsert_candidate(
+                    conv_tid,
+                    {
+                        "tool_id": conv_tid,
+                        "execute_via": "convert_units",
+                        "result_type": "unit",
+                        "tool_type": "converter",
+                        "name": f"{u['name']} ({u['symbol']})",
+                        "category_slug": c_slug,
+                        "unit_key": u["unit_key"],
+                        "symbol": u["symbol"],
+                        "short_desc": f"Unit {u['name']} [{u['symbol']}] in {c_slug}",
+                        "canonical_url": f"https://www.toolbox24.org/{c_slug}",
+                        "is_active": is_active_cat,
+                        "relevance_score": 0.9,
+                        "match_reason": "unit_symbol",
+                    },
+                    tier=2,
+                )
+
+        # Rank merged results by (-relevance_score, tier, tool_id) and enforce min_score
+        min_thresh = max(0.0, float(min_score))
+        ordered_keys = sorted(
+            (k for k, v in scored_map.items() if float(v.get("relevance_score", 0.0)) >= min_thresh),
+            key=lambda k: (-float(scored_map[k].get("relevance_score", 0.0)), tier_map.get(k, 3), k),
+        )
+        results = [scored_map[k] for k in ordered_keys]
 
         total_found = len(results)
         page = results[offset_clamped : offset_clamped + limit_clamped]
         has_more = (offset_clamped + len(page)) < total_found
         return {
             "query": query,
+            "search_mode": mode,
             "total": total_found,
             "offset": offset_clamped,
             "limit": limit_clamped,

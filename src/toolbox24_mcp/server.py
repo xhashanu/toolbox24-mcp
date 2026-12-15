@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import time
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -30,6 +31,7 @@ from toolbox24_mcp.models import (
     ManageCategoriesResult,
     ResolveUnitResult,
     SearchToolsResult,
+    SmartSolveResult,
     ToolSchemaResult,
     strip_schema_titles,
 )
@@ -50,97 +52,59 @@ MANAGE_ANNOTATIONS = ToolAnnotations(
 )
 
 _CONVERT_DESC = (
-    "Convert a numeric magnitude between two compatible physical, affine temperature, reciprocal, radix, "
-    "color, or currency units using exact ISO 80000 and NIST SP 811 factors. "
-    "Use this when both unit symbols are known and you need a verified single conversion; do not use to "
-    "disambiguate unknown unit symbols or check cross-dimension compatibility (use `resolve_unit_symbol` instead), "
-    "browse supported dimensions (use `list_categories` instead), or run multi-item batches, Engineering Bridges, "
-    "calculators, or utilities (use `search_tools` and `execute_tool` instead). "
-    "Both `from_unit` and `to_unit` must share a physical dimension (obtain canonical codes from `resolve_unit_symbol`, "
-    "e.g., `'kWh'`, `'MJ'`, `'psig'`, `'Δ°C'`); pass `value_exact_str` when trailing significant digits matter, and "
-    "omit `precision` to default to 8 significant digits. "
-    "Executes locally with zero network calls, no authentication, no rate limits, and deterministic Decimal/Fraction "
-    "arithmetic; unrecognized codes or dimensional mismatches return a structured `isError` response with closest "
-    "unit suggestions or cross-dimension `execute_tool` bridge hints."
+    "Convert a magnitude between compatible physical, affine temperature, reciprocal, radix, color, or currency units "
+    "(ISO 80000 / NIST SP 811). Use this when both unit symbols are known; do not use to disambiguate symbols "
+    "(use `resolve_unit_symbol`), browse dimensions (use `list_categories`), or run calculators/bridges/batches "
+    "(use `search_tools`, `execute_tool`, or `smart_solve`). Pass `value_exact_str` to preserve trailing sig-figs; "
+    "set `include_proof=false` for compact output."
 )
 
 _RESOLVE_UNIT_DESC = (
-    "Resolve ambiguous unit aliases, Unicode/SI micro prefixes (such as `'uF'` vs `'UF'`, `'μm'`, `'Δ°C'`, `'psig'`), "
-    "or colloquial names into exact canonical unit codes, and optionally verify dimensional compatibility between two symbols. "
-    "Use this before calling `convert_units` whenever a unit symbol is uncertain or when checking whether two quantities "
-    "require a physical Engineering Bridge; do not use to compute a numeric conversion (use `convert_units` instead), "
-    "list all 93 categories (use `list_categories` instead), or inspect calculator/bridge schemas (use `get_tool_schema` instead). "
-    "Provide `symbol` to inspect every matching category and SI factor; supply optional `target_symbol` to test pair "
-    "compatibility and receive exact `bridge:<id>` recommendations for `execute_tool` when dimensions differ, or filter "
-    "by `category` obtained from `list_categories`. "
-    "Executes locally against the embedded SQLite catalog in under 2 ms with zero network calls and no authentication, "
-    "returning normalized disambiguation guidance even when no unit matches."
+    "Resolve ambiguous unit aliases, Unicode/SI prefixes ('uF', 'μm', 'Δ°C', 'psig'), or colloquial names into "
+    "canonical unit codes and test pair compatibility. Use this before `convert_units` when a symbol is uncertain "
+    "or dimensions may differ; do not use to compute conversions (use `convert_units`), list categories "
+    "(use `list_categories`), or inspect tool schemas (use `get_tool_schema`)."
 )
 
 _LIST_CATEGORIES_DESC = (
-    "List the 93 ToolBox24 metrology dimensions, calculator/utility categories, 9 scientific discipline groups, and "
-    "7 domain packs with unit counts, active route counts, and total addressable catalog size (140,000+ tools). "
-    "Use this as the sole directory to discover valid `category`, `group`, and `pack` slugs or inspect which categories "
-    "are currently active; do not use to change active category scope (use `manage_categories` instead), search or paginate "
-    "individual tools (use `search_tools` instead), or look up individual unit symbols (use `resolve_unit_symbol` instead). "
-    "All parameters are optional: filter by `group` (e.g., `'mechanics_metrology'` or `'Mech'`), `pack` (e.g., "
-    "`'engineering_physics'`, `'lab_scientific'`), or `kind` (`'converter'`, `'calculator'`, `'utility'`), and set "
-    "`include_inactive=false` to restrict output to active categories only. "
-    "Executes locally in under 2 ms with zero network calls and no authentication; invalid group or pack slugs return a "
-    "structured `isError` listing every valid option."
+    "List all 93 ToolBox24 metrology dimensions, calculator/utility categories, 9 discipline groups, and 7 packs "
+    "with registered vs. virtual route counts. Use this to discover valid `category`, `group`, and `pack` slugs; "
+    "do not use to modify active scope (use `manage_categories`), search individual tools (use `search_tools`), "
+    "or resolve unit symbols (use `resolve_unit_symbol`)."
 )
 
 _SEARCH_TOOLS_DESC = (
-    "Search or paginate across the 140,000+ ToolBox24 catalog—including 139,800+ unit-conversion routes, 78 Multi-Variable "
-    "Engineering Bridges, 97 scientific/engineering/math calculators and reference solvers, and 175 developer/text/encoding/media utilities. "
-    "Use this to find exact `tool_id` identifiers or browse all tools within a specific `category`, `pack`, `sub_category`, or `tool_type`; "
-    "do not use to inspect a tool's full parameter schema (use `get_tool_schema` instead), execute a tool (use `execute_tool` instead), "
-    "run a known unit conversion (use `convert_units` instead), or list high-level category metadata (use `list_categories` instead). "
-    "Pass a keyword or unit-pair `query` (e.g., `'reynolds'`, `'steam table'`, `'mpg to l/100km'`) or leave `query` empty to browse "
-    "deterministically with `pack`, `category`, `sub_category`, or `tool_type` filters (obtain valid slugs from `list_categories`); "
-    "paginate large result sets with `limit` (default 10, max 25) and `offset` (default 0). "
-    "Executes locally via SQLite FTS5 and O(1) virtual route indexing in under 5 ms with zero network calls; invalid pack or "
-    "category filters return a structured `isError` with valid slugs."
+    "Search or paginate the 140,000+ ToolBox24 catalog (unit pairs, 78 bridges, 97 calculators, 175 utilities) with "
+    "weighted FTS5, exact/formula/semantic ranking (`search_mode`). Use this to find `tool_id`s or browse filters; "
+    "do not use to inspect schemas (use `get_tool_schema`), run tools (use `execute_tool`), or convert known units "
+    "(use `convert_units`)."
 )
 
 _GET_SCHEMA_DESC = (
-    "Retrieve the exact input JSON Schema, parameter constraints, governing formula, ISO standard, and a verified runnable "
-    "example for one catalog `tool_id` before calling `execute_tool`. "
-    "Use this for any `bridge:<id>`, calculator, scientific reference solver, utility, `converter:<category>`, `<from>-to-<to>` "
-    "converter route slug, or `'pipeline'`; do not use to search or discover tools (use `search_tools` instead), resolve "
-    "ambiguous unit symbols or check pair compatibility (use `resolve_unit_symbol` instead), or run computations (use "
-    "`execute_tool` or `convert_units` instead). "
-    "Obtain valid `tool_id` values from `search_tools` (e.g., `'reynolds-number-calculator'`, `'bridge:pressure_hydraulic_force'`, "
-    "`'darcy-weisbach-drop'`, `'batch-unit-converter'`, `'pipeline'`); check the returned `execute_via` field to confirm whether "
-    "to invoke `execute_tool` or `convert_units`. "
-    "Executes locally against the embedded SQLite catalog with zero network calls or authentication; unknown IDs return a "
-    "structured `isError` listing the top 5 closest matching `tool_id` values."
+    "Retrieve input JSON Schema, constraints, formula, standard, and worked example for one `tool_id` before "
+    "`execute_tool`. Use this for bridges, calculators, utilities, `converter:<slug>`, or `'pipeline'`; do not use "
+    "to search tools (use `search_tools`), resolve symbols (use `resolve_unit_symbol`), or run computations "
+    "(use `execute_tool` or `convert_units`)."
 )
 
 _EXECUTE_TOOL_DESC = (
-    "Execute one non-unit-conversion tool from the ToolBox24 catalog—including 78 Multi-Variable Engineering Bridges, "
-    "97 scientific/engineering/math calculators and reference solvers (ASME pipes, IAPWS-IF97 steam, ASTM B258 AWG, "
-    "Sellmeier optics, CODATA 2022/IAEA), 175 utilities, `'batch-unit-converter'`, or multi-step `'pipeline'` chains. "
-    "Use this after retrieving the tool's parameter specification from `get_tool_schema`; do not use for single same-dimension "
-    "unit conversions (use `convert_units` instead), discovering `tool_id`s (use `search_tools` instead), or inspecting schemas "
-    "(use `get_tool_schema` instead). "
-    "Pass an exact `tool_id` obtained from `search_tools` and a `params` object conforming to `get_tool_schema` (omitting `params` "
-    "defaults to `{}` for tools with default presets). "
-    "All bridges, calculators, datasets, and local utilities execute offline with deterministic arithmetic, engineering diagnostics, "
-    "and a 5-second pipeline deadline (SSRF-guarded network checkers query public hosts unless disabled); passing a same-dimension "
-    "converter slug or invalid parameters returns a structured `isError` routing to `convert_units` or listing closest valid tools/presets."
+    "Execute one bridge, calculator/solver (ASME, IAPWS-IF97, ASTM B258, Sellmeier, CODATA/IAEA), utility, "
+    "`'batch-unit-converter'`, or multi-step `'pipeline'`. Use this after `get_tool_schema`; do not use for single "
+    "unit conversions (use `convert_units`), discovery (use `search_tools`), or natural-language solving "
+    "(use `smart_solve`)."
 )
 
 _MANAGE_CATEGORIES_DESC = (
-    "Mutate or reset which of the 93 ToolBox24 categories and 7 domain packs are active in the current session "
-    "(persisting to `config.json` in stdio mode, or returning a ready-to-use `X-Toolbox24-Categories` header in stateless HTTP mode). "
-    "Use this only when narrowing or restoring active category scope via `action` (`'enable'`, `'disable'`, `'enable_pack'`, or `'reset'`); "
-    "do not use to inspect active categories, discipline groups, or pack lists (use `list_categories` instead) or to search tools "
-    "(use `search_tools` instead). "
-    "Supply `categories_csv` as a comma-separated list of category slugs or pack names obtained from `list_categories` "
-    "(e.g., `'pressure,torque'` or `'engineering_physics'`; omit `categories_csv` when `action='reset'` to restore all 93 categories). "
-    "Executes locally with zero network calls and emits `notifications/tools/list_changed` in stdio mode; unknown category or "
-    "pack names return a structured `isError` without modifying persisted configuration."
+    "Mutate or reset active categories/packs (`enable`, `disable`, `enable_pack`, `reset`). Persists to config.json "
+    "in stdio mode or returns `X-Toolbox24-Categories` header guidance in HTTP mode. Use this only to change scope; "
+    "do not use to inspect categories (use `list_categories`) or search tools (use `search_tools`)."
+)
+
+_SMART_SOLVE_DESC = (
+    "Deterministically solve natural-language engineering, physics, or conversion problems offline by extracting "
+    "quantities/units, discovering the matching bridge/calculator via `search_tools`, normalizing inputs via "
+    "`convert_units`, and executing via `execute_tool`. Use this for end-to-end NL requests; do not use when exact "
+    "`tool_id` and parameters are already known (use `execute_tool` or `convert_units` directly)."
 )
 
 _HTTP_SCOPE_NOTE = " In stateless HTTP mode, pass the `X-Toolbox24-Categories` header per request to narrow scope."
@@ -283,6 +247,11 @@ def create_server(
     integrity = idx.get_catalog_integrity()
     catalog_sha = integrity.get("catalog_sha256", "")
     total_catalog_tools = idx.get_total_catalog_tools()
+
+    def _exec_meta(started_at: float) -> dict[str, Any]:
+        return {
+            "duration_ms": round((time.perf_counter() - started_at) * 1000.0, 3),
+        }
 
     session_cli_cats: list[str] | None = list(cli_categories) if cli_categories is not None else None
     session_all_cats: bool = bool(all_categories)
@@ -537,15 +506,23 @@ def create_server(
                 continue
             if not include_inactive and cat["slug"] not in cfg.active_categories:
                 continue
+            u_cnt = int(cat["unit_count"])
+            a_cnt = int(cat["active_pair_count"])
+            t_cnt = int(cat["tool_count"])
+            v_cnt = max(0, u_cnt * max(0, u_cnt - 1))
             entry: dict[str, Any] = {
                 "slug": cat["slug"],
                 "name": cat["name"],
                 "discipline_group": cat["discipline_group"],
                 "kind": cat["kind"],
                 "coherent_si_unit": cat["coherent_si_unit"],
-                "unit_count": cat["unit_count"],
-                "active_pair_count": cat["active_pair_count"],
-                "tool_count": cat["tool_count"],
+                "unit_count": u_cnt,
+                "active_pair_count": a_cnt,
+                "tool_count": t_cnt,
+                "registered_tool_count": t_cnt,
+                "virtual_route_count": v_cnt,
+                "active_route_count": a_cnt,
+                "executable_tool_count": t_cnt + a_cnt,
                 "is_active": cat["slug"] in cfg.active_categories,
             }
             if cat["bridge_id"] is not None:
@@ -652,9 +629,23 @@ def create_server(
                 description="When true, includes matches from categories currently disabled via manage_categories or X-Toolbox24-Categories.",
             ),
         ] = False,
+        search_mode: Annotated[
+            Literal["auto", "exact", "keyword", "semantic"],
+            Field(
+                default="auto",
+                description="Search ranking mode: 'auto', 'exact', 'keyword', or 'semantic'.",
+            ),
+        ] = "auto",
+        compact: Annotated[
+            bool,
+            Field(
+                default=False,
+                description="When true, omits verbose short_desc/formula metadata from search results.",
+            ),
+        ] = False,
         ctx: Context | None = None,
     ) -> SearchToolsResult:
-        """Search or browse the 140k+ catalog with category, pack, sub_category, tool_type, and pagination."""
+        """Search or browse the 140k+ catalog with category, pack, sub_category, tool_type, search_mode, and pagination."""
         cfg = _resolve_request_config(ctx)
         if pack is not None and pack.strip():
             _resolve_pack_filter(pack)
@@ -672,7 +663,12 @@ def create_server(
             limit=limit,
             offset=offset,
             include_inactive=include_inactive,
+            search_mode=search_mode,
         )
+        if compact:
+            for item in res.get("results", []):
+                item.pop("short_desc", None)
+                item.pop("formula", None)
         res["scope_source"] = cfg.source
         return SearchToolsResult(**res)
 
@@ -719,11 +715,13 @@ def create_server(
                 category_slug="calculators",
                 tool_type="pipeline",
                 execute_via="execute_tool",
-                short_desc="Execute up to 20 sequential convert_units and execute_tool steps with $prev / $steps[i].field chaining.",
+                short_desc="Execute up to 20 convert_units and execute_tool steps with $prev, $steps[i], $vars.<name>, when, and assert_checks.",
                 canonical_url="https://www.toolbox24.org",
                 input_schema={
                     "type": "object",
                     "properties": {
+                        "compact": {"type": "boolean", "default": False, "description": "Omit verbose step proofs."},
+                        "variables": {"type": "object", "description": "Optional initial pipeline variables."},
                         "steps": {
                             "type": "array",
                             "maxItems": 20,
@@ -732,16 +730,20 @@ def create_server(
                                 "type": "object",
                                 "properties": {
                                     "op": {"type": "string", "enum": ["convert_units", "execute_tool"]},
+                                    "assign": {"type": "string"},
+                                    "when": {"type": "object"},
+                                    "assert_checks": {"type": "array"},
                                     "tool_id": {"type": "string"},
                                     "params": {"type": "object"},
                                     "value": {"type": ["number", "string"]},
                                     "from_unit": {"type": "string"},
                                     "to_unit": {"type": "string"},
+                                    "expected_unit": {"type": "string"},
                                     "category": {"type": "string"},
                                 },
                                 "required": ["op"],
                             },
-                        }
+                        },
                     },
                     "required": ["steps"],
                 },
@@ -751,6 +753,81 @@ def create_server(
                         {"op": "execute_tool", "tool_id": "bridge:pressure_hydraulic_force", "params": {"value": "$steps[0].value", "input_unit": "Pa"}},
                     ]
                 },
+            )
+
+        if clean_id in ("uncertainty-propagation", "sensitivity-analysis", "calculation-report"):
+            meta_specs = {
+                "uncertainty-propagation": (
+                    "Uncertainty Propagation (First-Order RSS)",
+                    "Propagate input parameter tolerances (±) through any calculator or bridge via central differences.",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "target_tool_id": {"type": "string", "description": "Calculator or bridge tool_id."},
+                            "base_params": {"type": "object", "description": "Nominal parameter dictionary."},
+                            "tolerances": {"type": "object", "description": "Map of parameter -> abs float or {'abs'|'pct': float}."},
+                            "output_key": {"type": "string", "description": "Optional target output key."},
+                        },
+                        "required": ["target_tool_id", "base_params", "tolerances"],
+                    },
+                    {
+                        "target_tool_id": "reynolds-number-calculator",
+                        "base_params": {"density_kg_m3": 998.2, "velocity_m_s": 2.0, "diameter_m": 0.05, "viscosity_pa_s": 0.001002},
+                        "tolerances": {"velocity_m_s": {"pct": 2.0}, "diameter_m": 0.001},
+                    },
+                ),
+                "sensitivity-analysis": (
+                    "Parameter Sensitivity Sweep",
+                    "Sweep one numeric input parameter across values and compute min/max/mean and arc elasticity.",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "target_tool_id": {"type": "string", "description": "Calculator or bridge tool_id."},
+                            "base_params": {"type": "object", "description": "Nominal parameter dictionary."},
+                            "sweep_param": {"type": "string", "description": "Parameter name to sweep."},
+                            "values": {"type": "array", "maxItems": 50, "description": "Sequence of numeric values."},
+                            "output_key": {"type": "string", "description": "Optional target output key."},
+                        },
+                        "required": ["target_tool_id", "base_params", "sweep_param", "values"],
+                    },
+                    {
+                        "target_tool_id": "reynolds-number-calculator",
+                        "base_params": {"density_kg_m3": 998.2, "velocity_m_s": 2.0, "diameter_m": 0.05, "viscosity_pa_s": 0.001002},
+                        "sweep_param": "velocity_m_s",
+                        "values": [0.5, 1.0, 2.0, 4.0],
+                    },
+                ),
+                "calculation-report": (
+                    "Reproducible Calculation Report Generator",
+                    "Execute a calculator or bridge and return a reproducible Markdown + structured calculation report.",
+                    {
+                        "type": "object",
+                        "properties": {
+                            "target_tool_id": {"type": "string", "description": "Calculator or bridge tool_id."},
+                            "params": {"type": "object", "description": "Tool input parameters."},
+                            "title": {"type": "string", "description": "Optional report heading."},
+                        },
+                        "required": ["target_tool_id", "params"],
+                    },
+                    {
+                        "target_tool_id": "reynolds-number-calculator",
+                        "params": {"density_kg_m3": 998.2, "velocity_m_s": 2.0, "diameter_m": 0.05, "viscosity_pa_s": 0.001002},
+                        "title": "Water Pipe Flow Verification",
+                    },
+                ),
+            }
+            m_name, m_desc, m_schema, m_ex = meta_specs[clean_id]
+            return ToolSchemaResult(
+                tool_id=clean_id,
+                slug=clean_id,
+                name=m_name,
+                category_slug="calculators",
+                tool_type="calculator",
+                execute_via="execute_tool",
+                short_desc=m_desc,
+                canonical_url="https://www.toolbox24.org/calculators",
+                input_schema=m_schema,
+                example=m_ex,
             )
 
         # 2. Converter category introspection: converter:<category_slug>
@@ -805,11 +882,18 @@ def create_server(
             record = idx.get_tool_record(f"bridge:{clean_id}")
 
         if record is not None:
+            meta_mod = importlib.import_module("toolbox24_mcp.engines.metadata")
             opt_details = {
                 k: record[k]
                 for k in ("sub_category", "formula", "iso_standard", "requires_extra")
                 if record.get(k) is not None
             }
+            opt_details["applicability_limits"] = meta_mod.get_applicability_limits(
+                str(record["tool_id"]), str(record["tool_type"]), str(record["category_slug"])
+            )
+            ver_cases = meta_mod.get_verification_cases(str(record["tool_id"]))
+            if ver_cases:
+                opt_details["verification_cases"] = ver_cases
             return ToolSchemaResult(
                 tool_id=record["tool_id"],
                 slug=record["slug"],
@@ -891,9 +975,17 @@ def create_server(
                 description="Tool-specific parameter object matching the input_schema from get_tool_schema (defaults to {} for tools with default presets).",
             ),
         ] = None,
+        compact: Annotated[
+            bool,
+            Field(
+                default=False,
+                description="When true, omits verbose derivation steps from bridge and pipeline outputs.",
+            ),
+        ] = False,
         ctx: Context | None = None,
     ) -> ExecuteToolResult:
         """Execute an engineering bridge, scientific/math calculator, dataset solver, utility, or pipeline."""
+        t0 = time.perf_counter()
         cfg = _resolve_request_config(ctx)
         clean_id = tool_id.strip()
         call_params: dict[str, Any] = dict(params) if isinstance(params, dict) else {}
@@ -916,8 +1008,49 @@ def create_server(
                 inactive_pair_mode=cfg.inactive_pair_mode,
                 transport_mode=transport_mode,
                 disable_network_checkers=disable_network_checkers,
+                compact=compact,
             )
+            pipe_res.setdefault(
+                "success",
+                pipe_res.get("failed_step_index") is None
+                and (pipe_res.get("diagnostics") or {}).get("status") != "FAIL",
+            )
+            pipe_res.setdefault(
+                "provenance",
+                {"formula": "Sequential/conditional multi-step pipeline", "standard": "ISO 80000 / NIST SP 811", "data_source": "toolbox24_catalog"},
+            )
+            pipe_res["execution"] = _exec_meta(t0)
             return ExecuteToolResult(**pipe_res)
+
+        if clean_id in ("uncertainty-propagation", "sensitivity-analysis", "calculation-report"):
+            analysis_mod = importlib.import_module("toolbox24_mcp.engines.analysis")
+            if clean_id == "uncertainty-propagation":
+                a_out = analysis_mod.propagate_uncertainty(
+                    call_params, index=idx, disable_network_checkers=disable_network_checkers
+                )
+            elif clean_id == "sensitivity-analysis":
+                a_out = analysis_mod.sensitivity_sweep(
+                    call_params, index=idx, disable_network_checkers=disable_network_checkers
+                )
+            else:
+                a_out = analysis_mod.generate_calculation_report(
+                    call_params, index=idx, disable_network_checkers=disable_network_checkers
+                )
+            a_diag = a_out.get("diagnostics") if isinstance(a_out.get("diagnostics"), dict) else None
+            return ExecuteToolResult(
+                tool_id=clean_id,
+                tool_type="calculator",
+                outputs=a_out,
+                diagnostics=a_diag,
+                citation={"standard": "JCGM 100:2008 / ISO 80000", "canonical_url": "https://www.toolbox24.org/calculators"},
+                success=(a_diag or {}).get("status") != "FAIL" if a_diag else True,
+                provenance={
+                    "formula": a_out.get("formula"),
+                    "standard": a_out.get("standard") or "JCGM 100:2008 (GUM)",
+                    "data_source": "toolbox24_analysis",
+                },
+                execution=_exec_meta(t0),
+            )
 
         record = idx.get_tool_record(clean_id)
         if record is None and clean_id and not clean_id.startswith("bridge:"):
@@ -934,6 +1067,11 @@ def create_server(
                     f"Call convert_units(value=..., from_unit={from_sym!r}, to_unit={to_sym!r}, category={comb['category_slug']!r}) instead."
                 )
 
+        if record is not None:
+            from toolbox24_mcp.engines.schema_validator import validate_tool_params
+
+            validate_tool_params(record.get("input_schema"), call_params, str(record["tool_id"]))
+
         is_bridge = False
         bridge_lookup = clean_id
         if record is not None:
@@ -945,8 +1083,13 @@ def create_server(
 
         # 2. Engineering Bridge execution
         if is_bridge or (clean_id.startswith("bridge:") and record is not None):
+            if record is not None and record.get("input_schema"):
+                sv_mod = importlib.import_module("toolbox24_mcp.engines.schema_validator")
+                sv_mod.validate_tool_params(record["input_schema"], call_params, str(record["tool_id"]))
             bridge_mod = importlib.import_module("toolbox24_mcp.engines.bridge")
             result = bridge_mod.execute_bridge(bridge_lookup, call_params, index=idx)
+            meta_mod = importlib.import_module("toolbox24_mcp.engines.metadata")
+            result.setdefault("provenance", meta_mod.build_execution_provenance(str(bridge_lookup), "bridge", result))
             bridge_url = (
                 (result.get("citation") or {}).get("canonical_url")
                 or result.get("canonical_url")
@@ -954,13 +1097,13 @@ def create_server(
                 or "https://www.toolbox24.org"
             )
             citation = dict(result.get("citation") or {})
-            citation.setdefault("standard", "ISO 80000")
-            citation.setdefault("nist_reference", "NIST SP 811")
-            citation.setdefault("codata_version", "2022")
+            citation.setdefault("standard", (record.get("iso_standard") if record else None) or "ISO 80000")
             citation.setdefault("canonical_url", str(bridge_url))
 
             diagnostics = result.pop("diagnostics", None)
             result.pop("citation", None)
+            if compact:
+                result.pop("derivation_steps", None)
 
             note: str | None = None
             cat_slug = result.get("category")
@@ -978,6 +1121,13 @@ def create_server(
                 diagnostics=diagnostics,
                 citation={k: str(v) for k, v in citation.items()},
                 note=note,
+                success=(diagnostics or {}).get("status") != "FAIL",
+                provenance={
+                    "formula": result.get("governing_law"),
+                    "standard": citation.get("standard"),
+                    "data_source": "toolbox24_bridges",
+                },
+                execution=_exec_meta(t0),
             )
 
         if record is None:
@@ -988,6 +1138,10 @@ def create_server(
             raise ToolError(
                 f"Network tool '{record['tool_id']}' is disabled (--disable-network-checkers)."
             )
+
+        if record.get("input_schema"):
+            sv_mod = importlib.import_module("toolbox24_mcp.engines.schema_validator")
+            sv_mod.validate_tool_params(record["input_schema"], call_params, str(record["tool_id"]))
 
         engine_module = str(record["engine_module"])
         engine_func = str(record["engine_func"])
@@ -1017,6 +1171,11 @@ def create_server(
             result = {"result": result}
         else:
             result = dict(result)
+        meta_mod = importlib.import_module("toolbox24_mcp.engines.metadata")
+        result.setdefault(
+            "provenance",
+            meta_mod.build_execution_provenance(str(record["tool_id"]), str(record["tool_type"]), result),
+        )
 
         diagnostics = result.pop("diagnostics", None)
         raw_citation = result.pop("citation", None)
@@ -1042,6 +1201,13 @@ def create_server(
             diagnostics=diagnostics,
             citation={k: str(v) for k, v in citation.items()},
             note=note,
+            success=(diagnostics or {}).get("status") != "FAIL" if isinstance(diagnostics, dict) else True,
+            provenance={
+                "formula": record.get("formula"),
+                "standard": citation.get("standard") or record.get("iso_standard"),
+                "data_source": result.get("data_source") or record.get("engine_module"),
+            },
+            execution=_exec_meta(t0),
         )
 
     @server.tool(
@@ -1163,7 +1329,62 @@ def create_server(
             },
         )
 
-    register_resources(server, idx, _resolve_request_config)
+    @server.tool(
+        name="smart_solve",
+        title="Solve Natural-Language Scientific & Engineering Problems",
+        description=_SMART_SOLVE_DESC + (_HTTP_SCOPE_NOTE if transport_mode == "http" else ""),
+        annotations=execute_annotations,
+    )
+    async def smart_solve(
+        request: Annotated[
+            str,
+            Field(
+                min_length=3,
+                description="Natural-language calculation, conversion, or engineering problem statement with quantities and units.",
+            ),
+        ],
+        target_units: Annotated[
+            list[str] | None,
+            Field(
+                default=None,
+                description="Optional list of target output unit symbols (e.g., ['N', 'kN', 'lbf']).",
+            ),
+        ] = None,
+        compact: Annotated[
+            bool,
+            Field(
+                default=False,
+                description="When true, omits verbose derivation steps to minimize response size.",
+            ),
+        ] = False,
+        ctx: Context | None = None,
+    ) -> SmartSolveResult:
+        """Deterministically discover, unit-normalize, and solve a natural-language engineering request."""
+        t0 = time.perf_counter()
+        cfg = _resolve_request_config(ctx)
+        ss_mod = importlib.import_module("toolbox24_mcp.engines.smart_solve")
+        res = ss_mod.execute_smart_solve(
+            request=request,
+            index=idx,
+            target_units=target_units,
+            compact=compact,
+            active_categories=cfg.active_categories,
+            inactive_pair_mode=cfg.inactive_pair_mode,
+            transport_mode=transport_mode,
+            disable_network_checkers=disable_network_checkers,
+        )
+        res["execution"] = _exec_meta(t0)
+        return SmartSolveResult(**res)
+
+    register_resources(
+        server,
+        idx,
+        _resolve_request_config,
+        server_meta={
+            "transport_mode": transport_mode,
+            "disable_network_checkers": disable_network_checkers,
+        },
+    )
     _compact_registered_tool_schemas(server)
     return server
 

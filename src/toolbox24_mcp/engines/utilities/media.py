@@ -10,6 +10,9 @@ from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB hard cap
+MAX_IMAGE_PIXELS = 25_000_000  # 25 MP decompression bomb cap
+
 _FMT_MAP = {
     "jpg": "JPEG",
     "jpeg": "JPEG",
@@ -40,13 +43,25 @@ def _load_bytes(params: dict[str, Any], transport_mode: str) -> bytes:
         b64 = str(params.get("data_base64", params.get("base64", ""))).strip()
         if "," in b64 and b64.startswith("data:"):
             b64 = b64.split(",", 1)[1]
-        return base64.b64decode(b64)
+        max_b64_len = ((MAX_IMAGE_BYTES + 2) // 3) * 4 + 16
+        if len(b64) > max_b64_len:
+            raise ToolError(f"Encoded image payload exceeds maximum allowed size ({MAX_IMAGE_BYTES} bytes).")
+        try:
+            raw = base64.b64decode(b64, validate=True)
+        except Exception as exc:
+            raise ToolError(f"Invalid base64 image payload: {exc}") from exc
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ToolError(f"Decoded image payload ({len(raw)} bytes) exceeds {MAX_IMAGE_BYTES} byte limit.")
+        return raw
     if "path" in params:
         if transport_mode == "http":
             raise ToolError("Local file paths are not allowed in remote HTTP mode; pass 'data_base64' instead.")
         p = Path(str(params["path"])).expanduser().resolve()
         if not p.is_file():
             raise ToolError(f"File not found: {p}")
+        size = p.stat().st_size
+        if size > MAX_IMAGE_BYTES:
+            raise ToolError(f"Image file ({size} bytes) exceeds {MAX_IMAGE_BYTES} byte limit.")
         return p.read_bytes()
     raise ToolError("Provide 'data_base64' (or local 'path' in stdio mode).")
 
@@ -84,8 +99,16 @@ def execute(func_name: str, params: dict[str, Any], *, context: dict[str, Any] |
         return {"bytes": len(raw), "valid": True}
 
     Image = _require_pillow()
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     raw = _load_bytes(params, transport_mode)
-    img = Image.open(io.BytesIO(raw))
+    try:
+        img = Image.open(io.BytesIO(raw))
+    except Exception as exc:
+        raise ToolError(f"Unable to decode image payload: {exc}") from exc
+    if (img.width * img.height) > MAX_IMAGE_PIXELS:
+        raise ToolError(
+            f"Image dimensions ({img.width}x{img.height} = {img.width * img.height} px) exceed {MAX_IMAGE_PIXELS} pixel limit."
+        )
 
     if func_name == "exif_reader":
         exif = img.getexif()

@@ -99,6 +99,7 @@ async def test_glama_tdqs_stage1_and_coherence_gate(transport_mode: str, tmp_pat
             "get_tool_schema",
             "execute_tool",
             "manage_categories",
+            "smart_solve",
         }
 
         for tool in tools:
